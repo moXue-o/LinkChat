@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 对话框 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M40,30h28a12,12 0 0 1 12,12v14a12,12 0 0 1 -12,12h-28a12,12 0 0 1 -12,-12v-14a12,12 0 0 1 12,-12z" />
+
+    <!-- 对话框的小尾巴 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M40,66h12l-12,12z" />
+
+    <!-- 锁身 -->
+    <path
+        android:fillColor="#4F6BFF"
+        android:pathData="M48,44h12a2,2 0 0 1 2,2v7a2,2 0 0 1 -2,2h-12a2,2 0 0 1 -2,-2v-7a2,2 0 0 1 2,-2z" />
+
+    <!-- 锁梁 -->
+    <path
+        android:strokeColor="#4F6BFF"
+        android:strokeWidth="2.5"
+        android:fillColor="#00000000"
+        android:pathData="M50,44v-3a4,4 0 0 1 8,0v3" />
+</vector>
