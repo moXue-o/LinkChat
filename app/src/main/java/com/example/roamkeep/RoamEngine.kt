@@ -176,6 +176,19 @@ class RoamEngine(private val port: Int = Core.PORT) {
     }
 
     /**
+     * 发一条加密控制帧（昵称/头像更新通知、确认等）。不进重传队列，丢了靠会合仓库兜底。
+     */
+    fun sendControl(plain: String): Boolean {
+        val target = peer ?: return false
+        val enc = Secure.encryptText(plain) ?: return false
+        val seq = synchronized(this) { seqNo++ }
+        val payload = "$TAG|CTL|$seq|$enc".toByteArray(StandardCharsets.UTF_8)
+        if (payload.size > MAX_DGRAM) return false
+        sendTo(target, payload)
+        return true
+    }
+
+    /**
      * 原样发一个文本包给当前对端（图片/文件分块用）。
      * 不进聊天重传队列：文件有自己的重传与补包机制，避免和文字消息互相拖慢。
      */
@@ -349,6 +362,9 @@ class RoamEngine(private val port: Int = Core.PORT) {
 
                 text.startsWith("$TAG|MSG|") -> handleIncomingMessage(text, from)
 
+                // 控制帧（昵称/头像更新通知与确认），解密后交给 Rendezvous 处理
+                text.startsWith("$TAG|CTL|") -> handleIncomingControl(text)
+
                 // 图片/文件的 UDP 分块帧（FM 头 / FD 数据 / FE 结束 / FN 补包 / FO 收全）
                 text.startsWith("$TAG|FM|") || text.startsWith("$TAG|FD|") ||
                     text.startsWith("$TAG|FE|") || text.startsWith("$TAG|FN|") ||
@@ -372,8 +388,19 @@ class RoamEngine(private val port: Int = Core.PORT) {
             Chat.add(false, "（收到一条无法解密的加密消息，请检查两边是否互扫过）", "UDP", false)
             return
         }
+        // \u0001 开头是控制帧（昵称/头像更新通知与确认），不显示为聊天消息
+        if (plain.startsWith("\u0001") && Rendezvous.onProfileControl(plain)) return
         Chat.add(false, plain, "UDP")
         Core.log("[对方] $plain")
+    }
+
+    private fun handleIncomingControl(text: String) {
+        val parts = text.split("|", limit = 4)
+        if (parts.size < 4) return
+        val plain = Secure.decryptText(parts[3]) ?: return
+        if (plain.startsWith("\u0001")) {
+            Rendezvous.onProfileControl(plain)
+        }
     }
 
     // ---------------- 本机换网检测 ----------------

@@ -1,22 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="brand">#4F6BFF</color>
-    <color name="brand_dark">#3A53D6</color>
-    <color name="brand_soft">#EDF0FF</color>
+    <!-- 启动窗口/图标背景；界面颜色全部由 Compose 主题提供 -->
+    <color name="ic_launcher_background">#FFFFFF</color>
+    <color name="window_background">#EAE9FC</color>
 
-    <color name="bg">#F6F7FB</color>
-    <color name="surface">#FFFFFF</color>
-
-    <color name="ink">#111827</color>
-    <color name="ink2">#6B7280</color>
-    <color name="ink3">#9CA3AF</color>
-    <color name="line">#EAECF2</color>
-
-    <color name="bubble_peer">#FFFFFF</color>
-    <color name="input_bg">#F1F3F8</color>
-    <color name="sys_bg">#ECEEF4</color>
-
-    <color name="ok">#16A34A</color>
-    <color name="warn">#F59E0B</color>
-    <color name="bad">#DC2626</color>
+    <!-- Jetchat 官方 Logo 配色（ic_jetchat*.xml 使用） -->
+    <color name="blue500">#0540F2</color>
+    <color name="blue800">#001CCF</color>
+    <color name="yellow700">#F3B711</color>
+    <color name="yellow_logo">@color/yellow700</color>
+    <color name="blue_logo">@color/blue500</color>
 </resources>

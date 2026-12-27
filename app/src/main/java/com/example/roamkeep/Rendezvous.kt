@@ -18,12 +18,19 @@ class Peer(
     val repo: String,
     val secret: String,
     val deviceId: String,
-    val name: String
+    @Volatile var name: String
 ) {
     @Volatile var lastSeen = 0L
     @Volatile var lastAddrs: List<String> = emptyList()
     @Volatile var lastError = ""
-    @Volatile var etag: String? = null
+    /**
+     * 本地已处理过的「对方会合文件最新一次提交」的 commit 哈希。
+     * 每轮先查最新 commit 哈希：相同就直接跳过（不下载文件、不解密）；
+     * 变了才下载完整文件并解密。commit 接口不可用时退回文件 sha / 本地 SHA-256。
+     */
+    @Volatile var lastCommit: String? = null
+    /** 对方会合文件里带来的头像（base64 JPEG，内存里缓存一份用于显示）。 */
+    @Volatile var avatarB64: String = ""
     @Volatile var appliedKey = ""
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -63,6 +70,8 @@ object Rendezvous {
 
     private const val PREFS = "roam_rdv"
     private const val WAIT_IDLE_MS = 5_000L
+    /** 哨兵值：强制下一轮重写自己的地址文件（即使本机暂时没有 IPv6 地址）。 */
+    private const val FORCE_PUBLISH = "__force_publish__"
     /** 未连接时的查询节奏：刚断开查得勤，久等之后放慢。 */
     private const val IDLE_FAST_MS = 5_000L
     private const val IDLE_SLOW_MS = 30_000L
@@ -92,12 +101,24 @@ object Rendezvous {
         private set
     @Volatile var deviceName = ""
         private set
+    /** 本机头像（base64 JPEG），随会合文件同步给好友；更换后调用 refreshAvatar()。 */
+    @Volatile var avatarB64 = ""
+        private set
 
     @Volatile private var running = false
     @Volatile private var woke = false
     @Volatile private var forceSync = false
-    @Volatile private var publishedKey = ""
+    @Volatile private var publishedKey = FORCE_PUBLISH
     @Volatile private var lastPublishAt = 0L
+    /** 昵称/头像刚改过：发布成功后要主动通知在线好友，并等对方确认。 */
+    @Volatile private var pendingProfileNotify = false
+    /** 本机发出资料更新通知后，等待对方确认的随机编号。 */
+    @Volatile private var awaitingAckNonce: String? = null
+    /** 收到对方的资料更新通知后，待核对并确认的资料指纹。 */
+    private class IncomingProfile(val nonce: String, val name: String, val av: String) {
+        val at: Long = System.currentTimeMillis()
+    }
+    @Volatile private var incomingProfile: IncomingProfile? = null
     @Volatile private var lastResult = ""
     @Volatile private var lastOkAt = 0L
     /** 上一次看到的「本机地址指纹」，用来发现换网。 */
@@ -134,6 +155,7 @@ object Rendezvous {
             deviceName = (Build.MODEL ?: "Android").replace("|", " ").take(18)
             p.edit().putString("deviceName", deviceName).apply()
         }
+        avatarB64 = AvatarStore.publishB64(ctx)
         loadPeers()
         ensureActivePeer()
         // 旧版本的消息没有好友归属，归给当前好友，升级后历史记录还在
@@ -189,18 +211,111 @@ object Rendezvous {
             ?.putString("token", token)
             ?.putString("apiBase", apiBase)
             ?.apply()
-        publishedKey = ""
+        publishedKey = FORCE_PUBLISH
+        forceSync = true
         wake()
     }
 
-    /** 修改昵称：别人扫码时看到的名字。 */
+    /** 修改昵称：立刻重写自己的会合文件，好友那头读到后会自动更新显示。 */
     fun saveDeviceName(raw: String) {
         val v = raw.trim().replace("|", " ").take(18)
         if (v.isEmpty() || v == deviceName) return
         deviceName = v
         prefs?.edit()?.putString("deviceName", v)?.apply()
-        publishedKey = ""
+        pendingProfileNotify = true
+        publishedKey = FORCE_PUBLISH
+        forceSync = true
         wake()
+    }
+
+    /** 头像更新：重新读取发布用的头像数据，并立即重新同步给所有好友。 */
+    fun refreshAvatar() {
+        val ctx = Core.appContext ?: return
+        avatarB64 = AvatarStore.publishB64(ctx)
+        pendingProfileNotify = true
+        publishedKey = FORCE_PUBLISH
+        forceSync = true
+        wake()
+    }
+
+    // ---------------- 资料更新通知 / 对方确认（在线时走 P2P 控制帧） ----------------
+    // 控制帧明文以 \u0001 开头，加密后和普通聊天消息一样在 TCP / UDP 上传输；
+    // 对方收到后立即拉一次仓库，确认昵称/头像已与通知一致才回 ACK。
+
+    private fun avatarSig(b64: String): String =
+        if (b64.isEmpty()) "none"
+        else sha256Hex(b64.toByteArray(Charsets.UTF_8)).take(12)
+
+    private fun sendControl(frame: String): Boolean {
+        val tcp = Core.tcpChat
+        if (tcp != null && tcp.send(frame)) return true
+        val eng = Core.engine
+        if (eng != null && eng.sendControl(frame)) return true
+        return false
+    }
+
+    /** 资料发布成功后：把新昵称/头像指纹通知当前在线好友。 */
+    private fun notifyProfileNow() {
+        val nonce = Secure.newDeviceId()
+        val json = JSONObject()
+            .put("nonce", nonce)
+            .put("name", deviceName)
+            .put("av", avatarSig(avatarB64))
+        val frame = "\u0001PROFILE|$json"
+        awaitingAckNonce = nonce
+        if (sendControl(frame)) {
+            Core.log("已把新的昵称/头像通知对方，等待对方确认")
+        } else {
+            awaitingAckNonce = null
+        }
+    }
+
+    /**
+     * 处理 TCP / UDP 收到的资料控制帧（已解密明文）。返回 true 表示这是控制帧、不应显示成聊天消息。
+     */
+    fun onProfileControl(plain: String): Boolean {
+        if (plain.startsWith("\u0001PROFILE_ACK|")) {
+            val nonce = plain.removePrefix("\u0001PROFILE_ACK|").trim()
+            if (nonce.isNotEmpty() && nonce == awaitingAckNonce) {
+                awaitingAckNonce = null
+                Core.log("对方已确认收到新的昵称/头像")
+            }
+            return true
+        }
+        if (!plain.startsWith("\u0001PROFILE|")) return false
+        val json = try {
+            JSONObject(plain.removePrefix("\u0001PROFILE|"))
+        } catch (_: Exception) {
+            return true
+        }
+        val nonce = json.optString("nonce").trim()
+        val name = json.optString("name").trim().replace("|", " ").take(18)
+        val av = json.optString("av").trim().ifEmpty { "none" }
+        if (nonce.isEmpty()) return true
+        incomingProfile = IncomingProfile(nonce, name, av)
+        Core.log("对方更新了昵称/头像，正在读取并确认…")
+        syncNow()
+        return true
+    }
+
+    /** 收到对方资料通知后：读出对方文件并核对昵称/头像，一致才回 ACK；超时放弃（后续自然同步）。 */
+    private fun confirmIncomingProfileIfReady() {
+        val want = incomingProfile ?: return
+        val p = peers.firstOrNull { it.deviceId == Core.activePeerId }
+        if (p == null) {
+            incomingProfile = null
+            return
+        }
+        val match = p.name == want.name && avatarSig(p.avatarB64) == want.av
+        if (match) {
+            incomingProfile = null
+            if (sendControl("\u0001PROFILE_ACK|${want.nonce}")) {
+                Core.log("已读取并确认对方的新昵称/头像")
+            }
+        } else if (System.currentTimeMillis() - want.at > 8000L) {
+            incomingProfile = null
+            Core.log("对方资料更新读取超时，稍后会自然同步")
+        }
     }
 
     /** 返回给用户看的配置问题，没问题返回 null。 */
@@ -265,6 +380,84 @@ object Rendezvous {
         Core.log("已配对「$nameIn」：$svc / $repoIn")
         wake()
         return "已添加「$nameIn」。请让对方也扫你一次，两边都扫完才能聊天。"
+    }
+
+    // ---------------- 蓝牙面对面配对（LC3） ----------------
+
+    /** 自己的平台标识：自定义平台用 API 地址，其余用 gitee / github。 */
+    fun selfServiceTag(): String =
+        if (service == SERVICE_CUSTOM) apiBase.trimEnd('/') else service
+
+    private fun platformName(svc: String): String = when {
+        svc == SERVICE_GITHUB -> "GitHub"
+        svc == SERVICE_GITEE -> "Gitee"
+        svc == SERVICE_CUSTOM || svc.startsWith("http") -> "自建 Gitea"
+        else -> svc.ifBlank { "未知平台" }
+    }
+
+    /**
+     * 配对前检查对方资料和自己的同步配置是否可用；可用返回 null，否则返回给用户看的原因。
+     * 规则与读仓库时一致：两端必须选同一个同步平台，且自己有可用的仓库 / 令牌。
+     */
+    fun pairProblem(peerSvc: String, peerRepo: String, peerSecret: String, peerDev: String): String? {
+        val ownProblem = configProblem()
+        if (ownProblem != null) return "请先在设置里完成同步服务：$ownProblem"
+        if (token.isBlank()) return "请先在设置里填写访问令牌"
+        if (peerDev.isEmpty()) return "对方的配对资料不完整"
+        if (peerDev == deviceId) return "不能和自己的设备配对"
+        if (!peerRepo.contains("/")) return "对方的仓库地址不对"
+        if (peerSecret.length < 8) return "对方的配对码不完整"
+        val svc = peerSvc.trim()
+        val peerCustom = svc == SERVICE_CUSTOM || svc.startsWith("http")
+        if (peerCustom) {
+            if (service != SERVICE_CUSTOM) {
+                return "同步平台不一致：你用的是 ${platformName(service)}，对方是自建 Gitea，请两边先选同一个平台"
+            }
+            if (svc.startsWith("http") && svc.trimEnd('/') != apiBase.trimEnd('/')) {
+                return "同步平台不一致：你们用的自建 Gitea 服务器地址不同，请两边填同一个"
+            }
+        } else if (svc != service) {
+            return "同步平台不一致：你用的是 ${platformName(service)}，对方是 ${platformName(svc)}，请两边先选同一个平台"
+        }
+        return null
+    }
+
+    /**
+     * 蓝牙配对成功后写入好友：以刚刚握手得到的对方“当前最新资料”为准，
+     * 替换同设备号的旧记录（修复旧配对码不一致），刷新会话密钥并立即重新同步。
+     */
+    @Synchronized
+    fun addPairedPeer(
+        peerSvc: String,
+        peerRepo: String,
+        peerSecret: String,
+        peerDev: String,
+        peerName: String
+    ): String? {
+        val problem = pairProblem(peerSvc, peerRepo, peerSecret, peerDev)
+        if (problem != null) return problem
+        val svc = peerSvc.trim()
+        val repoClean = peerRepo.trim()
+        val secretClean = peerSecret.trim()
+        val nameClean = peerName.trim().ifEmpty { "对方手机" }
+        val old = peers.firstOrNull { it.deviceId == peerDev }
+        if (old != null) peers.remove(old)
+        peers.add(Peer(svc, repoClean, secretClean, peerDev, nameClean))
+        persistPeers()
+        ensureActivePeer()
+        refreshChatKeys()
+        // 让本机地址文件和对方仓库的缓存都重新读一遍
+        publishedKey = FORCE_PUBLISH
+        forceSync = true
+        if (Core.activePeerId == peerDev) {
+            Core.engine?.resetPeers()
+            Core.tcpChat?.dropBroken()
+            Core.tcpChat?.retryNow()
+            Chat.touch()
+        }
+        Core.log("已配对「$nameClean」：$svc / $repoClean")
+        wake()
+        return null
     }
 
     fun removePeer(deviceId: String): Boolean {
@@ -342,7 +535,7 @@ object Rendezvous {
 
     /** 用户点了「立即同步」：不用等下一轮，且重新读一次。 */
     fun syncNow() {
-        publishedKey = ""
+        publishedKey = FORCE_PUBLISH
         forceSync = true
         wake()
     }
@@ -374,15 +567,16 @@ object Rendezvous {
             val netChanged = keyNow != lastLocalKey
             if (netChanged) {
                 lastLocalKey = keyNow
-                publishedKey = ""
+                publishedKey = FORCE_PUBLISH
                 forceSync = true
                 for (p in peers) {
-                    p.etag = null
+                    p.lastCommit = null
                     p.appliedKey = ""
                 }
                 Core.log("网络已变化，重新上报本机地址并强制重读对方仓库")
             }
 
+            val forcedSync = forceSync
             if (forceSync) {
                 forceSync = false
                 rounds = 0
@@ -391,15 +585,16 @@ object Rendezvous {
             val linked = Core.tcpOk || Core.stateOk
             // 刚断开这一下必须完整重读一次，不能吃旧缓存
             if (wasLinked && !linked) {
-                for (p in peers) p.etag = null
+                for (p in peers) p.lastCommit = null
                 Core.log("连接已断开，强制重读对方仓库")
             }
             wasLinked = linked
             // 链路确实还在收包就不用读；只是「标志还亮着」但已经 15 秒没收到东西，
             // 才每 30 秒去仓库确认一次，避免僵死连接把地址刷新堵死。
+            // 用户主动点了同步（换昵称/头像等）时即使已连接也马上同步一次。
             val heardRecently = Core.lastHeardAt > 0 &&
                 System.currentTimeMillis() - Core.lastHeardAt < 15_000L
-            if (linked && !netChanged && (heardRecently ||
+            if (linked && !netChanged && !forcedSync && incomingProfile == null && (heardRecently ||
                     System.currentTimeMillis() - lastReadAt < LINKED_READ_MS)
             ) {
                 rounds = 0
@@ -415,6 +610,10 @@ object Rendezvous {
                 if (err == null) {
                     publishedKey = key
                     lastPublishAt = System.currentTimeMillis()
+                    if (pendingProfileNotify) {
+                        pendingProfileNotify = false
+                        notifyProfileNow()
+                    }
                 } else {
                     fails++
                     lastResult = "写入失败：$err"
@@ -424,6 +623,7 @@ object Rendezvous {
             // 未连接时必须自己查：入站连接会被动态防火墙丢掉，
             // 指望对方连进来是走不通的，只有先读到新地址、自己发包才有回包。
             val readErr = readAllPeers()
+            confirmIncomingProfileIfReady()
             lastReadAt = System.currentTimeMillis()
             if (readErr == null) {
                 fails = 0
@@ -476,7 +676,8 @@ object Rendezvous {
     private fun publishSelf(): String? {
         val api = gitFor(ownServiceTag(), repo) ?: return "平台设置不完整"
         val addrs = Core.localAddrs().map { it.first }
-        if (addrs.isEmpty()) return "本机没有全局 IPv6 地址（当前网络不支持 IPv6）"
+        // 即使当前没有全局 IPv6 地址也要写一份（addrs 为空）：
+        // 否则仓库里会一直是旧配对码加密的旧文件，对方重新配对后仍然解不开，表现为“配对码不一致”。
         val json = JSONObject().apply {
             put("v", 2)
             put("dev", deviceId)
@@ -484,6 +685,7 @@ object Rendezvous {
             put("port", Core.PORT)
             put("addrs", JSONArray(addrs))
             put("ts", System.currentTimeMillis())
+            if (avatarB64.isNotEmpty()) put("avatar", avatarB64)
         }.toString()
         val bytes = Secure.sealFile(secret, json) ?: return "加密失败"
         val path = "rk/$deviceId.json"
@@ -492,7 +694,7 @@ object Rendezvous {
         if (head.error != null && !head.notFound) return head.error
         val err = httpPut(api, path, bytes, head.sha)
         if (err != null) return err
-        if (publishedKey != Core.localKey()) {
+        if (publishedKey != Core.localKey() && addrs.isNotEmpty()) {
             Core.log("已把本机地址写进仓库：" + addrs.first())
         }
         return null
@@ -512,13 +714,20 @@ object Rendezvous {
                 p.lastError = "平台和你不一样（${p.service}），请两边选同一个"
                 continue
             }
-            val f = httpGet(api, "rk/${p.deviceId}.json", p.etag)
+            val path = "rk/${p.deviceId}.json"
+            // 先查对方文件最新一次提交的 commit 哈希：与本地记录相同 → 文件没变，什么都不用下载
+            val commit = httpLatestCommit(api, path)
+            if (commit.sha != null && commit.sha == p.lastCommit) {
+                p.lastSeen = System.currentTimeMillis()
+                continue
+            }
+            val f = httpGet(api, path, null)
             if (f.notModified) {
                 p.lastSeen = System.currentTimeMillis()
-                p.lastError = ""
                 continue
             }
             if (f.notFound) {
+                p.lastCommit = null
                 val msg = "对方还没保存设置（仓库里没有对方的地址文件）"
                 if (p.lastError != msg) Core.log("「${p.name}」：$msg")
                 p.lastError = msg
@@ -529,28 +738,47 @@ object Rendezvous {
                 lastErr = p.lastError
                 continue
             }
-            val bytes = f.bytes
+            // commit 接口不可用（或该路径还没有提交）时，用 contents 返回的文件 sha 兜底判断
+            if (commit.sha == null && commit.error == null) {
+                val fileSha = f.sha.orEmpty()
+                if (fileSha.isNotEmpty() && fileSha == p.lastCommit) {
+                    p.lastSeen = System.currentTimeMillis()
+                    continue
+                }
+            }
+            // commit 哈希变了（或接口不可用）：此时才下载完整文件并解密
+            val bytes = fetchFull(api, f)
             if (bytes == null || bytes.isEmpty()) {
-                p.lastError = "对方文件是空的"
+                p.lastError = "读取对方文件失败，稍后重试"
+                lastErr = p.lastError
                 continue
             }
-            // ETag 必须等「解密 + 解析」都成功后再记，否则一次失败会把错误内容永久缓存住
+            // 本地记录：优先用 commit 哈希；接口不可用时退回文件 sha / 本地 SHA-256
+            val digest = commit.sha ?: f.sha ?: sha256Hex(bytes)
             val plain = Secure.openFile(p.secret, bytes)
             if (plain == null) {
-                // 解不开就清掉缓存标记：否则下一轮带旧 ETag 拿到 304，
-                // 永远不再重新取文件，对方换了地址也读不到（表现为一直连旧地址）。
-                p.etag = null
-                p.lastError = "解密失败（两边配对码不一致，请重新互扫）"
-                Core.log("「${p.name}」的会合文件解不开，已清掉缓存，稍后重新完整读取")
+                p.lastCommit = null
+                p.lastError = "配对资料不一致，点「重新配对」修复"
+                Core.log("「${p.name}」的会合文件解不开（配对资料不一致），已清掉缓存，稍后重新完整读取")
                 continue
             }
             val obj = try {
                 JSONObject(plain)
             } catch (_: Exception) {
-                p.etag = null
+                p.lastCommit = null
                 p.lastError = "对方文件内容损坏"
                 continue
             }
+            p.lastCommit = digest
+            // 对方改了昵称：跟着更新本地记录，抽屉 / 聊天标题 / 好友列表自动刷新
+            val remoteName = obj.optString("name", "").trim().replace("|", " ").take(18)
+            if (remoteName.isNotEmpty() && remoteName != p.name) {
+                p.name = remoteName
+                persistPeers()
+                Core.log("「$remoteName」更新了昵称")
+            }
+            // 对方换了头像：更新内存里的头像数据，界面轮询到后自动刷新
+            p.avatarB64 = obj.optString("avatar", "").trim()
             val arr = obj.optJSONArray("addrs")
             val addrs = ArrayList<String>()
             if (arr != null) {
@@ -560,7 +788,6 @@ object Rendezvous {
                 }
             }
             p.lastAddrs = addrs
-            f.etag?.let { p.etag = it }
             p.lastSeen = System.currentTimeMillis()
             p.lastError = if (addrs.isEmpty()) "对方当前没有可用地址" else ""
             if (addrs.isNotEmpty()) applyAddrs(p, addrs)
@@ -615,7 +842,11 @@ object Rendezvous {
         val etag: String?,
         val notModified: Boolean,
         val notFound: Boolean,
-        val error: String?
+        val error: String?,
+        /** 完整原文件下载地址（contents 接口的 content 可能被截短时用） */
+        val downloadUrl: String? = null,
+        /** 文件真实大小；-1 表示平台没返回 */
+        val size: Long = -1L
     )
 
     /** 把「服务 + 仓库」变成可用的接口对象；平台不一致返回 null。 */
@@ -637,6 +868,54 @@ object Rendezvous {
         }
         val kind = if (svc == SERVICE_GITEE) "gitee" else "github"
         return GitApi(kind, repoPath, token, base)
+    }
+
+    private class CommitInfo(val sha: String?, val error: String?)
+
+    /**
+     * 查某个文件最近一次提交（commit）的哈希。
+     * 返回 sha=null 且 error=null 表示该路径还没有任何提交（文件不存在）。
+     */
+    private fun httpLatestCommit(api: GitApi, path: String): CommitInfo {
+        var conn: HttpURLConnection? = null
+        try {
+            val encodedPath = URLEncoder.encode(path, "UTF-8")
+            val url = if (api.kind == "gitee") {
+                api.base + "/repos/" + api.repo + "/commits?path=" + encodedPath +
+                    "&per_page=1&access_token=" + URLEncoder.encode(api.token, "UTF-8")
+            } else {
+                api.base + "/repos/" + api.repo + "/commits?path=" + encodedPath + "&per_page=1"
+            }
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8000
+                readTimeout = 12000
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", "RoamKeep-Android")
+                setRequestProperty("Accept", "application/json")
+            }
+            if (api.kind != "gitee") {
+                conn.setRequestProperty("Authorization", "Bearer ${api.token}")
+                conn.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+            }
+            val code = conn.responseCode
+            if (code != 200) return CommitInfo(null, "HTTP $code")
+            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val arr = try {
+                JSONArray(text)
+            } catch (_: Exception) {
+                return CommitInfo(null, "commit 列表格式不对")
+            }
+            if (arr.length() == 0) return CommitInfo(null, null)
+            val sha = arr.optJSONObject(0)?.optString("sha", "").orEmpty()
+            return CommitInfo(sha.ifEmpty { null }, null)
+        } catch (e: Exception) {
+            return CommitInfo(null, "网络问题：${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun httpGet(api: GitApi, path: String, etag: String?): Fetched {
@@ -673,6 +952,7 @@ object Rendezvous {
             } catch (_: Exception) {
                 return Fetched(null, null, null, false, true, null)
             }
+            // sha 是 Git 对文件内容算出的哈希：文件一变它就变，用它先判断“要不要重新读”。
             val sha = obj.optString("sha", "").ifEmpty { null }
             val content = obj.optString("content", "")
             val bytes = if (content.isEmpty()) {
@@ -684,9 +964,50 @@ object Rendezvous {
                     ByteArray(0)
                 }
             }
-            return Fetched(bytes, sha, conn.getHeaderField("ETag"), false, false, null)
+            // 注意：Gitee 的 contents 接口会把 base64 的 content 截短，这里只把它当“元数据 + 小文件”用；
+            // 真要读内容时由 fetchFull() 根据大小决定是否改用 download_url 拉完整原文件。
+            val declaredSize = obj.optLong("size", -1L)
+            val downloadUrl = obj.optString("download_url", "").ifEmpty { null }
+            return Fetched(bytes, sha, conn.getHeaderField("ETag"), false, false, null, downloadUrl, declaredSize)
         } catch (e: Exception) {
             return Fetched(null, null, null, false, false, "网络问题：${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /** 取完整文件：contents 返回的 content 长度和真实大小一致就直接用，否则按 download_url 下原文件。 */
+    private fun fetchFull(api: GitApi, f: Fetched): ByteArray? {
+        val b = f.bytes
+        if (b != null && b.isNotEmpty() && (f.size < 0L || b.size.toLong() == f.size)) return b
+        val url = f.downloadUrl ?: return b?.takeIf { it.isNotEmpty() }
+        val raw = httpGetRaw(api, url)
+        return raw ?: b?.takeIf { it.isNotEmpty() }
+    }
+
+    /** 通过 download_url 下载完整原文件（Gitee 的 contents 接口会截断 base64 内容）。 */
+    private fun httpGetRaw(api: GitApi, downloadUrl: String): ByteArray? {
+        var conn: HttpURLConnection? = null
+        try {
+            // Gitee 公开仓库的 raw 地址不需要令牌；GitHub 的 raw 地址带上令牌以支持私有仓库
+            val url = if (api.kind == "gitee") downloadUrl else downloadUrl
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8000
+                readTimeout = 12000
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", "RoamKeep-Android")
+                if (api.kind != "gitee") {
+                    setRequestProperty("Authorization", "Bearer ${api.token}")
+                }
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) return null
+            return conn.inputStream.use { it.readBytes() }
+        } catch (_: Exception) {
+            return null
         } finally {
             try {
                 conn?.disconnect()
@@ -753,6 +1074,19 @@ object Rendezvous {
             else -> "HTTP $code"
         }
         return if (detail.isEmpty()) head else "$head $detail"
+    }
+
+    /** 文件内容 SHA-256（十六进制），用来检测对方的地址文件是否变化。 */
+    private fun sha256Hex(data: ByteArray): String {
+        return try {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            val out = md.digest(data)
+            val sb = StringBuilder(out.size * 2)
+            for (b in out) sb.append("%02x".format(b.toInt() and 0xFF))
+            sb.toString()
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     // ---------------- 本地存储 ----------------

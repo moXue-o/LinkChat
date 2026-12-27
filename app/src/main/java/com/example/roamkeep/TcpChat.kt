@@ -294,6 +294,8 @@ class TcpChat(private val port: Int = Core.PORT) {
                     Chat.add(false, "（收到一条无法解密的加密消息，请检查两边是否互扫过）", "TCP", false)
                     continue
                 }
+                // \u0001 开头是控制帧（昵称/头像更新通知与确认），不显示为聊天消息
+                if (plain.startsWith("\u0001") && Rendezvous.onProfileControl(plain)) continue
                 Chat.add(false, plain, "TCP")
                 Core.log("[对方] $plain")
             }

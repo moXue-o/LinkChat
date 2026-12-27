@@ -19,6 +19,11 @@ object Core {
     const val MODE_BASIC = "basic"
     const val MODE_SHIZUKU = "shizuku"
 
+    /** 主题模式：跟随系统 / 始终浅色 / 始终深色。 */
+    const val THEME_SYSTEM = "system"
+    const val THEME_LIGHT = "light"
+    const val THEME_DARK = "dark"
+
     private const val MAX_LOG = 400
     private const val PREFS = "roam"
 
@@ -50,6 +55,8 @@ object Core {
     @Volatile var guardEnabled = true
     /** 是否从最近任务列表里隐藏自己。 */
     @Volatile var hideFromRecents = false
+    /** 界面主题偏好，取值 THEME_SYSTEM / THEME_LIGHT / THEME_DARK。 */
+    @Volatile var themeMode = THEME_SYSTEM
     @Volatile var serviceAlive = false
     /** 主界面是否在前台：不在前台时收到消息才发通知。 */
     @Volatile var appForeground = false
@@ -67,6 +74,7 @@ object Core {
             showNotification = p.getBoolean("notify", false)
             guardEnabled = p.getBoolean("guard", true)
             hideFromRecents = p.getBoolean("hide_task", false)
+            themeMode = p.getString("theme_mode", THEME_SYSTEM) ?: THEME_SYSTEM
             activePeerId = p.getString("active_peer", "") ?: ""
         }
         Chat.restore()
@@ -91,6 +99,16 @@ object Core {
     fun saveHideFromRecents(v: Boolean) {
         hideFromRecents = v
         prefs?.edit()?.putBoolean("hide_task", v)?.apply()
+    }
+
+    /** 保存主题偏好（跟随系统 / 浅色 / 深色）。 */
+    fun saveThemeMode(m: String) {
+        val v = when (m) {
+            THEME_LIGHT, THEME_DARK -> m
+            else -> THEME_SYSTEM
+        }
+        themeMode = v
+        prefs?.edit()?.putString("theme_mode", v)?.apply()
     }
 
     fun savedPeers(): List<String> =
