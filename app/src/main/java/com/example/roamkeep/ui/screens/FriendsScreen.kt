@@ -74,9 +74,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.example.roamkeep.BleCentral
 import com.example.roamkeep.BlePeripheral
 import com.example.roamkeep.BlePermissions
-import com.example.roamkeep.Core
 import com.example.roamkeep.Pairing
-import com.example.roamkeep.Rendezvous
+import com.example.roamkeep.Remote
 import com.example.roamkeep.ui.components.InitialAvatar
 import com.example.roamkeep.ui.components.SectionCard
 import com.example.roamkeep.ui.components.SectionTitle
@@ -131,14 +130,8 @@ private data class FriendItem(
     val avatar: String = ""
 )
 
-private fun friendList(): List<FriendItem> = Rendezvous.peersSnapshot().map { p ->
-    val status = when {
-        p.deviceId == Core.activePeerId && (Core.tcpOk || Core.stateOk) -> "已连接"
-        p.lastError.isNotEmpty() -> p.lastError
-        p.lastSeen > 0L -> "已配对"
-        else -> "已配对，等待第一次同步"
-    }
-    FriendItem(p.deviceId, p.name, p.repo, status, p.lastError.isNotEmpty(), p.avatarB64)
+private fun friendList(): List<FriendItem> = Remote.friends().map {
+    FriendItem(it.deviceId, it.name, it.repo, it.status, it.bad, it.avatar)
 }
 
 /**
@@ -172,7 +165,7 @@ fun FriendsScreen(
     val peripheral = remember { BlePeripheral(appContext) }
     val central = remember { BleCentral(appContext) }
     val configProblem = rememberPolledState(key = "friends_cfg", intervalMs = 1500L) {
-        Rendezvous.configProblem().orEmpty()
+        Remote.pairInfo().configProblem
     }
     val friends = rememberPolledState(key = "friends_list", intervalMs = 1200L) { friendList() }
 
@@ -205,7 +198,7 @@ fun FriendsScreen(
             phase = PairPhase.Failed("对方的回执不完整", FriendsTab.SCAN)
             return
         }
-        val err = Rendezvous.addPairedPeer(peer.svc, peer.repo, peer.secret, peer.deviceId, peer.name)
+        val err = Remote.addPairedPeer(peer.svc, peer.repo, peer.secret, peer.deviceId, peer.name)
         central.stop()
         if (err != null) {
             phase = PairPhase.Failed(err, FriendsTab.SCAN)
@@ -229,7 +222,12 @@ fun FriendsScreen(
             phase = PairPhase.Failed("这不是 LinkChat 的交友二维码", FriendsTab.SCAN)
             return
         }
-        if (s.deviceId == Rendezvous.deviceId) {
+        val info = Remote.pairInfo()
+        if (info.deviceId.isEmpty()) {
+            phase = PairPhase.Failed("后台服务还没准备好，请稍后重试", FriendsTab.SCAN)
+            return
+        }
+        if (s.deviceId == info.deviceId) {
             phase = PairPhase.Failed("这是你自己的二维码，请扫对方的码", FriendsTab.SCAN)
             return
         }
@@ -253,11 +251,11 @@ fun FriendsScreen(
             return
         }
         val me = Pairing.PeerInfo(
-            Rendezvous.deviceId,
-            Rendezvous.deviceName,
-            Rendezvous.selfServiceTag(),
-            Rendezvous.repo,
-            Rendezvous.secret,
+            info.deviceId,
+            info.deviceName,
+            info.serviceTag,
+            info.repo,
+            info.secret,
             ""
         ).toJson().put("nonce", s.nonce)
         val hello = try {
@@ -303,15 +301,11 @@ fun FriendsScreen(
             aad = Pairing.transcript(invite.inviteId, invite.pubB64, bPub)
             key = Pairing.deriveKey(invite.keyPair.private, bPub, invite.pubB64, bPub, invite.inviteId)
         } catch (_: Throwable) {
-            Core.log("配对：收到无法验证的请求，已忽略")
             return
         }
-        val payload = Pairing.openPayload(key, aad, env, "hello", invite.inviteId) ?: run {
-            Core.log("配对：收到无法解密的请求，已忽略")
-            return
-        }
+        val payload = Pairing.openPayload(key, aad, env, "hello", invite.inviteId) ?: return
         val peer = Pairing.PeerInfo.from(payload) ?: return
-        val problem = Rendezvous.pairProblem(peer.svc, peer.repo, peer.secret, peer.deviceId)
+        val problem = Remote.pairProblem(peer.svc, peer.repo, peer.secret, peer.deviceId)
         if (problem != null) {
             peripheral.dropPeer()
             phase = PairPhase.Failed(problem, FriendsTab.PRESENT)
@@ -337,8 +331,13 @@ fun FriendsScreen(
             phase = PairPhase.Failed(msg, FriendsTab.PRESENT)
             return
         }
+        val info = Remote.pairInfo()
+        if (info.deviceId.isEmpty()) {
+            phase = PairPhase.Failed("后台服务还没准备好，请稍后重试", FriendsTab.PRESENT)
+            return
+        }
         val invite = try {
-            Pairing.newInvite()
+            Pairing.newInvite(info.deviceId, info.deviceName)
         } catch (_: Throwable) {
             phase = PairPhase.Failed("无法生成配对二维码，请重试", FriendsTab.PRESENT)
             return
@@ -512,12 +511,13 @@ fun FriendsScreen(
             }
             return
         }
+        val info = Remote.pairInfo()
         val me = Pairing.PeerInfo(
-            Rendezvous.deviceId,
-            Rendezvous.deviceName,
-            Rendezvous.selfServiceTag(),
-            Rendezvous.repo,
-            Rendezvous.secret,
+            info.deviceId,
+            info.deviceName,
+            info.serviceTag,
+            info.repo,
+            info.secret,
             ""
         ).toJson()
         val okBytes = try {
@@ -531,7 +531,7 @@ fun FriendsScreen(
         peripheral.send(okBytes) { ok ->
             sending = false
             if (ok) {
-                val err = Rendezvous.addPairedPeer(
+                val err = Remote.addPairedPeer(
                     st.peer.svc, st.peer.repo, st.peer.secret, st.peer.deviceId, st.peer.name
                 )
                 if (err == null) {
@@ -844,10 +844,10 @@ fun FriendsScreen(
             text = { Text("只删这一位，其他好友不受影响。聊天记录会保留。") },
             confirmButton = {
                 TextButton(onClick = {
-                    val ok = Rendezvous.removePeer(target.deviceId)
+                    val ok = Remote.removePeer(target.deviceId)
                     deleteTarget = null
                     context.toast(if (ok) "已删除「${target.name}」" else "删除失败")
-                    Rendezvous.syncNow()
+                    Remote.syncNow()
                 }) { Text("删除", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {

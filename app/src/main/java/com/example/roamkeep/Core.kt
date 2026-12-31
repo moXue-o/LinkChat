@@ -60,6 +60,8 @@ object Core {
     @Volatile var serviceAlive = false
     /** 主界面是否在前台：不在前台时收到消息才发通知。 */
     @Volatile var appForeground = false
+    /** 界面进程最近一次心跳上报“我在前台”的时间；心跳断了就当前台已不在。 */
+    @Volatile var uiForegroundAt = 0L
     @Volatile var appContext: Context? = null
     /** 当前正在聊的好友（Peer.deviceId）。切换好友时所有收发都以它为准。 */
     @Volatile var activePeerId = ""

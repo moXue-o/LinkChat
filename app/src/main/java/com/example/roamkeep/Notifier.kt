@@ -21,11 +21,26 @@ object Notifier {
     private fun channel(ctx: Context) {
         if (Build.VERSION.SDK_INT < 26) return
         val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
-        if (nm.getNotificationChannel(CHANNEL) != null) return
+        val existing = nm.getNotificationChannel(CHANNEL)
+        if (existing != null) {
+            if (existing.importance == NotificationManager.IMPORTANCE_NONE) {
+                Core.log("消息通知渠道被系统关闭了，请到系统设置里重新打开本应用的通知")
+            }
+            return
+        }
+        val sound = android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_NOTIFICATION)
+        val attrs = android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL, "新消息", NotificationManager.IMPORTANCE_HIGH).apply {
                 description = "收到好友消息时提醒，可直接在通知栏回复"
                 enableVibration(true)
+                vibrationPattern = longArrayOf(0, 300, 150, 300)
+                enableLights(true)
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+                if (sound != null) setSound(sound, attrs)
             }
         )
     }
@@ -72,7 +87,12 @@ object Notifier {
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setVibrate(longArrayOf(0, 300, 150, 300))
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setWhen(System.currentTimeMillis())
+            .setShowWhen(true)
             .setContentIntent(contentPi)
             .addAction(action)
             .build()
@@ -93,9 +113,20 @@ object Notifier {
         }
     }
 
-    /** 回到前台时清掉所有消息通知（不动保活那条）。 */
+    /** 回到前台时清掉所有消息通知（不动保活那条 2001）。界面进程和后台进程都可以调用。 */
     fun clearAll(ctx: Context) {
         val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
+        try {
+            // 通知由 :net 进程发出，界面进程内存里没有 id 集合，这里按系统里的活跃通知逐条撤掉
+            for (sbn in nm.activeNotifications) {
+                if (sbn.id == 2001) continue
+                try {
+                    nm.cancel(sbn.id)
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
         synchronized(active) {
             for (id in active.toList()) {
                 try {

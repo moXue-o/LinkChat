@@ -63,6 +63,13 @@ class RoamService : Service() {
     private var isForeground = false
     private var guardBound = false
 
+    /** UI 进程通过 Binder 发来的所有查询 / 命令都在这里进 [RemoteHandler]。 */
+    private val binder = object : IRemoteService.Stub() {
+        override fun request(method: String?, args: String?): String {
+            return RemoteHandler.handle(applicationContext, this@RoamService, method ?: "", args ?: "{}")
+        }
+    }
+
     private val guardConn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             guardBound = true
@@ -102,10 +109,17 @@ class RoamService : Service() {
         startGuard()
 
         WatchdogReceiver.schedule(this)
+        EnsureAliveJobService.ensureScheduled(this)
+        Thread({
+            try {
+                ShizukuManager.refresh()
+            } catch (_: Throwable) {
+            }
+        }, "shizuku-refresh").start()
         updateKeepDetail()
         handler.post(ticker)
         Core.log(
-            "保活服务启动：后台服务 + 锁 + 双进程守护 + 看门狗" +
+            "保活服务启动（独立 :net 进程）：后台服务 + 锁 + 双进程守护 + 看门狗 + JobScheduler" +
                 if (Core.showNotification) "，常驻通知已开启" else "，无通知模式"
         )
     }
@@ -116,14 +130,17 @@ class RoamService : Service() {
         val fromBackground = intent?.getBooleanExtra(EXTRA_PROMOTE, false) == true
         syncNotification(fromBackground)
         startGuard()
+        WatchdogReceiver.schedule(this)
+        EnsureAliveJobService.ensureScheduled(this)
         updateKeepDetail()
         return START_STICKY
     }
 
-    /** 任务被划掉时触发：立刻安排 1 秒后自启。 */
+    /** 任务被划掉时触发：立刻安排 1 秒后自启，并补一次周期任务。 */
     override fun onTaskRemoved(rootIntent: Intent?) {
         Core.log("检测到任务被划掉，安排自启")
         WatchdogReceiver.arm(this, 1000)
+        EnsureAliveJobService.ensureScheduled(this)
         super.onTaskRemoved(rootIntent)
     }
 
@@ -149,7 +166,13 @@ class RoamService : Service() {
         super.onDestroy()
     }
 
-    override fun onBind(intent: Intent?): IBinder? = null
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    /** 设置页改了“常驻通知”开关后立刻生效（默认仍然是无通知模式）。 */
+    fun refreshNotificationMode() {
+        syncNotification(fromBackground = false)
+        updateKeepDetail()
+    }
 
     // ---------------- 引擎 ----------------
 
@@ -280,7 +303,7 @@ class RoamService : Service() {
     private fun updateKeepDetail() {
         val pm = getSystemService(POWER_SERVICE) as PowerManager
         val whitelisted = pm.isIgnoringBatteryOptimizations(packageName)
-        val mode = if (Core.mode == Core.MODE_SHIZUKU) "Shizuku 模式" else "基础模式"
+        val mode = if (Core.mode == Core.MODE_SHIZUKU) "Shizuku / Stellar 模式" else "基础模式"
         Core.keepDetail = buildString {
             append("模式：").append(mode).append('\n')
             append("常驻通知：").append(if (Core.showNotification) "开启（最稳）" else "关闭（观感优先）")

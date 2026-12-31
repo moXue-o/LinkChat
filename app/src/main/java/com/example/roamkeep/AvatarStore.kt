@@ -92,8 +92,8 @@ object AvatarStore {
                 tmp.copyTo(target, overwrite = true)
                 tmp.delete()
             }
-            // 重新读取发布用数据并让会合线程立刻同步给对方
-            Rendezvous.refreshAvatar()
+            // 通知后台 :net 进程重新读取头像并立刻同步给对方
+            Remote.refreshAvatar()
             true
         } catch (_: Throwable) {
             false

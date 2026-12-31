@@ -42,6 +42,7 @@ class WatchdogReceiver : BroadcastReceiver() {
         Core.init(context)
         Core.log("看门狗唤醒：确认服务存活")
         RoamService.startFromBackground(context)
+        EnsureAliveJobService.ensureScheduled(context)
         schedule(context)
     }
 }

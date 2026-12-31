@@ -90,7 +90,7 @@ object Pairing {
 
     // ---------------- 邀请 / 二维码 ----------------
 
-    fun newInvite(): Invite {
+    fun newInvite(deviceId: String, deviceName: String): Invite {
         val idBytes = ByteArray(8).also { rnd.nextBytes(it) }
         val inviteId = hex(idBytes)
         val kp = newKeyPair()
@@ -98,11 +98,11 @@ object Pairing {
         val nonce = b64(ByteArray(16).also { rnd.nextBytes(it) })
         val expiresAt = System.currentTimeMillis() + TTL_MS
         val name = try {
-            URLEncoder.encode(Rendezvous.deviceName, "UTF-8")
+            URLEncoder.encode(deviceName, "UTF-8")
         } catch (_: Exception) {
             "phone"
         }
-        val qr = "$PREFIX|inv=$inviteId|dev=${Rendezvous.deviceId}|name=$name" +
+        val qr = "$PREFIX|inv=$inviteId|dev=$deviceId|name=$name" +
             "|pk=$pub|n=$nonce|exp=${expiresAt / 1000}"
         return Invite(inviteId, kp, pub, nonce, expiresAt, qr)
     }

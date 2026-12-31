@@ -53,6 +53,8 @@ object ShizukuManager {
         val commands = listOf(
             "am set-standby-bucket $pkg active",
             "appops set $pkg RUN_ANY_IN_BACKGROUND allow",
+            // MIUI / HyperOS 的「自启动」AppOps（10008），允许应用被 shell / 闹钟 / 服务拉起
+            "appops set $pkg 10008 allow",
             "dumpsys deviceidle whitelist +$pkg"
         )
         var ok = 0
@@ -65,19 +67,38 @@ object ShizukuManager {
     }
 
     /**
-     * 在 shell 侧留一个守护循环：即使 App 被划掉、进程被杀，
-     * 它也会在 20 秒内把服务拉回来。这是「划掉后依然运行」最有效的一招。
+     * 在 shell 侧留一个守护循环（参考 Stellar 的守护思路，但守护的是我们的 App）：
+     * 每 5 秒检查一次进程，App 被杀就立刻让 shell 帮忙拉起 :net 后台服务。
+     * shell 身份不受普通 App 的后台启动限制。
      */
     fun startShellGuard(pkg: String) {
         if (!ensureGranted()) return
-        stopShellGuard()
+        // 已有新版守护存活就直接复用：每次打开 App 都杀旧重建会留下几秒空窗，
+        // 万一用户正好在这几秒里划掉最近任务，就没有守护拉起服务了。
+        val existing = "if [ -f $GUARD_PID ]; then " +
+            "p=\$(cat $GUARD_PID 2>/dev/null); " +
+            "if [ -n \"\$p\" ] && [ -d /proc/\$p ] && grep -q ReviveActivity /proc/\$p/cmdline 2>/dev/null " +
+            "&& grep -q \"sleep 3\" /proc/\$p/cmdline 2>/dev/null; then exit 0; fi; " +
+            "kill \$p 2>/dev/null; rm -f $GUARD_PID; fi; exit 1"
+        if (exec(existing) == 0) {
+            Core.log("shizuku> shell 守护已在运行，无需重建")
+            return
+        }
+        // 只检查后台网络进程 :net 是否存在。
+        // 注意：HyperOS / MIUI 会拦截 shell 直接 start-service / start-foreground-service
+        // （WakePathChecker + Android 后台启动限制），所以改成先补上 MIUI 自启动权限，
+        // 再显式启动透明 ReviveActivity，由它在前台身份下把 RoamService 拉起来（不显示界面）。
         val loop = "while true; do " +
-            "if ! pidof $pkg >/dev/null 2>&1; then " +
-            "am start-foreground-service --user 0 -n $pkg/.RoamService --ez promote true >/dev/null 2>&1; " +
-            "fi; sleep 20; done"
-        val cmd = "($loop) >/dev/null 2>&1 & echo \$! > $GUARD_PID"
+            "if ! ps -A | grep -q \"$pkg:net\"; then " +
+            "appops set $pkg 10008 allow >/dev/null 2>&1; " +
+            "appops set $pkg RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1; " +
+            "am set-standby-bucket $pkg active >/dev/null 2>&1; " +
+            "dumpsys deviceidle whitelist +$pkg >/dev/null 2>&1; " +
+            "am start --user 0 -n $pkg/.ReviveActivity >/dev/null 2>&1; " +
+            "fi; sleep 3; done"
+        val cmd = "(nohup sh -c '$loop' >/dev/null 2>&1 </dev/null & echo \$! > $GUARD_PID)"
         val code = exec(cmd)
-        Core.log("shizuku> 启动 shell 守护  ${if (code == 0) "成功（20 秒内自动拉起被杀的进程）" else "失败($code)"}")
+        Core.log("shizuku> 启动 shell 守护  ${if (code == 0) "成功（3 秒内自动拉起被杀的后台服务）" else "失败($code)"}")
     }
 
     fun stopShellGuard() {

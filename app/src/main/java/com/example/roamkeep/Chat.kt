@@ -169,7 +169,29 @@ object Chat {
         }
         version++
         persist()
-        if (!m.mine && !Core.appForeground) notifyIncoming(m.text)
+        if (!m.mine && shouldNotify()) notifyIncoming(m.text)
+    }
+
+    /**
+     * 什么时候该发通知：界面在后台，或者虽然停在前台但屏幕已熄灭/已锁屏。
+     * 后者以前会漏通知（App 停在聊天页直接按电源键锁屏的情况）。
+     */
+    private fun shouldNotify(): Boolean {
+        // 界面进程每 2 秒上报一次“在前台”心跳；心跳停了（被杀/崩溃）也按不在前台处理
+        val uiForeground = Core.appForeground &&
+            System.currentTimeMillis() - Core.uiForegroundAt < 6000L
+        if (!uiForeground) return true
+        return try {
+            val ctx = Core.appContext ?: return false
+            val km = ctx.getSystemService(android.content.Context.KEYGUARD_SERVICE)
+                as? android.app.KeyguardManager
+            if (km?.isKeyguardLocked == true) return true
+            val pm = ctx.getSystemService(android.content.Context.POWER_SERVICE)
+                as? android.os.PowerManager
+            pm != null && !pm.isInteractive
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     /** 更新传输进度或结果；save=false 时只在内存里改，避免频繁写盘。 */

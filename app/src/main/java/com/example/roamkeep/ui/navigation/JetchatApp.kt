@@ -54,7 +54,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.roamkeep.Core
-import com.example.roamkeep.Rendezvous
+import com.example.roamkeep.Remote
 import com.example.roamkeep.ui.components.InitialAvatar
 import com.example.roamkeep.ui.components.JetchatLogo
 import com.example.roamkeep.ui.screens.ChatScreen
@@ -64,7 +64,6 @@ import com.example.roamkeep.ui.screens.ProfileScreen
 import com.example.roamkeep.ui.screens.SettingsScreen
 import com.example.roamkeep.ui.state.ConversationUi
 import com.example.roamkeep.ui.state.DrawerUi
-import com.example.roamkeep.ui.state.buildDrawerUi
 import com.example.roamkeep.ui.state.rememberPolledState
 import com.example.roamkeep.ui.theme.JetchatDimens
 import com.example.roamkeep.ui.theme.JetchatTheme
@@ -92,8 +91,8 @@ fun JetchatApp() {
         val backStackEntry by navController.currentBackStackEntryAsState()
         val currentRoute = backStackEntry?.destination?.route
 
-        // 抽屉会话列表轮询（1.2s 一次，只建不可变快照）
-        val drawerUi = rememberPolledState(key = "drawer", intervalMs = 1200L) { buildDrawerUi() }
+        // 抽屉会话列表轮询（1.2s 一次，从后台 :net 进程取快照）
+        val drawerUi = rememberPolledState(key = "drawer", intervalMs = 1200L) { Remote.drawerUi() }
 
         val openSettings: () -> Unit = {
             if (currentRoute != Routes.SETTINGS) {
@@ -121,7 +120,7 @@ fun JetchatApp() {
                         ui = drawerUi,
                         currentRoute = currentRoute,
                         onSelectConversation = { peerId ->
-                            Rendezvous.activate(peerId)
+                            Remote.activatePeer(peerId)
                             scope.launch { drawerState.close() }
                             if (currentRoute != Routes.CHAT) {
                                 navController.navigate(Routes.CHAT) {
@@ -161,7 +160,7 @@ fun JetchatApp() {
                     FriendsScreen(
                         onBack = { navController.popBackStack() },
                         onOpenChat = { peerId ->
-                            Rendezvous.activate(peerId)
+                            Remote.activatePeer(peerId)
                             navController.popBackStack(Routes.CHAT, false)
                         },
                         onOpenSettings = openSettings
@@ -181,8 +180,12 @@ fun JetchatApp() {
                     SettingsScreen(
                         themeMode = themeMode,
                         onThemeModeChange = { mode ->
-                            Core.saveThemeMode(mode)
-                            themeMode = Core.themeMode
+                            Remote.saveThemeMode(mode)
+                            themeMode = when (mode) {
+                                Core.THEME_LIGHT -> Core.THEME_LIGHT
+                                Core.THEME_DARK -> Core.THEME_DARK
+                                else -> Core.THEME_SYSTEM
+                            }
                         },
                         onBack = { navController.popBackStack() },
                         onOpenFriends = openFriends

@@ -85,24 +85,21 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.example.roamkeep.Chat
 import com.example.roamkeep.ChatMsg
-import com.example.roamkeep.FileTransfer
 import com.example.roamkeep.KIND_FILE
 import com.example.roamkeep.KIND_IMAGE
 import com.example.roamkeep.R
+import com.example.roamkeep.Remote
 import com.example.roamkeep.ui.components.EmptyState
 import com.example.roamkeep.ui.components.InitialAvatar
 import com.example.roamkeep.ui.components.JetchatLogo
 import com.example.roamkeep.ui.components.toneColor
 import com.example.roamkeep.ui.state.ChatUi
-import com.example.roamkeep.ui.state.buildActiveChatUi
 import com.example.roamkeep.ui.state.rememberPolledState
 import com.example.roamkeep.ui.util.ImageCache
 import com.example.roamkeep.ui.util.LocalImage
 import com.example.roamkeep.ui.util.clockText
 import com.example.roamkeep.ui.util.daySeparatorText
-import com.example.roamkeep.ui.util.fileSendBlockReason
 import com.example.roamkeep.ui.util.fileSizeText
 import com.example.roamkeep.ui.util.openChatMedia
 import com.example.roamkeep.ui.theme.LocalIsDarkTheme
@@ -146,8 +143,8 @@ fun ChatScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val clipboard = LocalClipboardManager.current
 
-    // 主页始终跟随当前好友；700ms 轮询，消息列表按 Chat.version 缓存
-    val ui = rememberPolledState(key = "chat", intervalMs = 700L) { buildActiveChatUi() }
+    // 主页始终跟随当前好友；700ms 从后台 :net 进程取一次快照
+    val ui = rememberPolledState(key = "chat", intervalMs = 700L) { Remote.chatUi() }
     var draft by rememberSaveable(ui.peerId) { mutableStateOf("") }
     val listState = rememberLazyListState()
 
@@ -156,10 +153,16 @@ fun ChatScreen(
     }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) FileTransfer.sendAsync(context, uri)
+        if (uri != null) {
+            val err = Remote.sendFile(uri.toString())
+            if (err != null) showSnackbar(err)
+        }
     }
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) FileTransfer.sendAsync(context, uri)
+        if (uri != null) {
+            val err = Remote.sendFile(uri.toString())
+            if (err != null) showSnackbar(err)
+        }
     }
 
     // 只有消息列表或好友变化时才重新分组，轮询 tick 不重算
@@ -213,18 +216,12 @@ fun ChatScreen(
                     UserInput(
                         draft = draft,
                         onDraftChange = { draft = it },
-                        onPickImage = {
-                            val reason = fileSendBlockReason()
-                            if (reason != null) showSnackbar(reason) else imagePicker.launch("image/*")
-                        },
-                        onPickFile = {
-                            val reason = fileSendBlockReason()
-                            if (reason != null) showSnackbar(reason) else filePicker.launch("*/*")
-                        },
+                        onPickImage = { imagePicker.launch("image/*") },
+                        onPickFile = { filePicker.launch("*/*") },
                         onSend = {
                             val text = draft.trim()
                             if (text.isNotEmpty()) {
-                                val err = Chat.send(text)
+                                val err = Remote.sendText(text)
                                 if (err == null) draft = "" else showSnackbar(err)
                             }
                         }

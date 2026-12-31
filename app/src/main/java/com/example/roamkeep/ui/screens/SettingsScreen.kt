@@ -2,6 +2,7 @@ package com.example.roamkeep.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -47,6 +48,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,16 +65,14 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.roamkeep.AvatarStore
-import com.example.roamkeep.BackgroundVisibility
 import com.example.roamkeep.Core
-import com.example.roamkeep.Peer
-import com.example.roamkeep.Rendezvous
-import com.example.roamkeep.RoamService
+import com.example.roamkeep.Remote
 import com.example.roamkeep.ShizukuManager
 import com.example.roamkeep.ui.components.InfoRow
 import com.example.roamkeep.ui.components.SectionCard
 import com.example.roamkeep.ui.components.SectionTitle
 import com.example.roamkeep.ui.components.ThinDivider
+import com.example.roamkeep.ui.state.SettingsPeerData
 import com.example.roamkeep.ui.state.rememberPolledState
 import com.example.roamkeep.ui.theme.JetchatDimens
 import com.example.roamkeep.ui.util.APACHE_LICENSE_NAME
@@ -81,54 +81,9 @@ import com.example.roamkeep.ui.util.toast
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/** 设置页需要展示的真实状态（不含用户正在编辑的输入）。 */
-private data class SettingsUiState(
-    val peers: List<SettingsPeerRow>,
-    val configProblem: String?,
-    val rdvStatus: String,
-    val shizukuText: String
-)
-
-private data class SettingsPeerRow(
-    val deviceId: String,
-    val name: String,
-    val repo: String,
-    val stateText: String
-)
-
-private fun peerStateText(p: Peer): String {
-    if (p.deviceId == Core.activePeerId && (Core.tcpOk || Core.stateOk)) return "已连接"
-    if (p.lastError.isNotEmpty()) return p.lastError
-    if (p.lastSeen == 0L) return "还没读到对方的地址"
-    val min = (System.currentTimeMillis() - p.lastSeen) / 60000
-    val whenText = if (min < 1) "不到 1 分钟前更新" else "$min 分钟前更新"
-    val where = if (p.lastAddrs.isEmpty()) "" else " · ${p.lastAddrs.first()}"
-    return whenText + where
-}
-
-private fun shizukuText(): String = when {
-    !ShizukuManager.available -> "Shizuku：未安装或未启动。装好后可以让后台更不容易被系统清理。"
-    ShizukuManager.granted -> "Shizuku：已授权，后台更稳。"
-    else -> "Shizuku：已连接，等待授权。"
-}
-
-/** 预编译正则：去掉「（N 秒前成功）」这类每秒变化的内容，避免整页频繁重组。 */
-private val secondsAgoRegex = Regex("（\\d+ 秒前成功）")
-
-private fun stableRdvStatus(): String =
-    Rendezvous.statusText().replace(secondsAgoRegex, "")
-
-private fun buildSettingsUi(): SettingsUiState = SettingsUiState(
-    peers = Rendezvous.peersSnapshot().map {
-        SettingsPeerRow(it.deviceId, it.name, it.repo, peerStateText(it))
-    },
-    configProblem = Rendezvous.configProblem(),
-    rdvStatus = stableRdvStatus(),
-    shizukuText = shizukuText()
-)
-
 /**
  * 设置页（Compose 版，Jetchat 视觉语言）。
+ * 数据与操作都通过 Remote 走后台 :net 进程；界面进程自己不持有网络状态。
  * 分类：设备资料 / 同步服务 / 好友管理 / 后台运行 / 外观 / 问题排查 / 关于。
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -144,25 +99,54 @@ fun SettingsScreen(
     val snackbar = remember { SnackbarHostState() }
     val clipboard = LocalClipboardManager.current
 
-    val ui = rememberPolledState(key = "settings", intervalMs = 1500L) { buildSettingsUi() }
+    val ui = rememberPolledState(key = "settings", intervalMs = 1500L) { Remote.settingsUi() }
 
-    // 表单草稿：只初始化一次，不被轮询覆盖
-    var nameDraft by rememberSaveable { mutableStateOf(Rendezvous.deviceName) }
-    var repoDraft by rememberSaveable { mutableStateOf(Rendezvous.repo) }
-    var tokenDraft by rememberSaveable { mutableStateOf(Rendezvous.token) }
-    var apiDraft by rememberSaveable { mutableStateOf(Rendezvous.apiBase) }
-    var serviceDraft by rememberSaveable { mutableStateOf(Rendezvous.service) }
+    // 表单草稿：拿到后台第一份快照后填充一次，之后不被轮询覆盖
+    var initialized by rememberSaveable { mutableStateOf(false) }
+    var nameDraft by rememberSaveable { mutableStateOf("") }
+    var repoDraft by rememberSaveable { mutableStateOf("") }
+    var tokenDraft by rememberSaveable { mutableStateOf("") }
+    var apiDraft by rememberSaveable { mutableStateOf("") }
+    var serviceDraft by rememberSaveable { mutableStateOf("gitee") }
     var tokenVisible by rememberSaveable { mutableStateOf(false) }
 
-    var notifyOn by rememberSaveable { mutableStateOf(Core.showNotification) }
-    var guardOn by rememberSaveable { mutableStateOf(Core.guardEnabled) }
-    var hideTaskOn by rememberSaveable { mutableStateOf(Core.hideFromRecents) }
+    var notifyOn by rememberSaveable { mutableStateOf(false) }
+    var guardOn by rememberSaveable { mutableStateOf(true) }
+    var hideTaskOn by rememberSaveable { mutableStateOf(false) }
+    var manualAddrs by rememberSaveable { mutableStateOf("") }
 
-    var manualAddrs by rememberSaveable { mutableStateOf(Core.savedPeers().joinToString("\n")) }
-
-    var pendingDelete by remember { mutableStateOf<SettingsPeerRow?>(null) }
+    var pendingDelete by remember { mutableStateOf<SettingsPeerData?>(null) }
     var clearConfirm by remember { mutableStateOf(false) }
     var licenseOpen by remember { mutableStateOf(false) }
+
+    // Shizuku / Stellar 状态在主进程实时检测（每 1.5 秒刷新一次）
+    var shizukuStatus by remember { mutableStateOf("Shizuku / Stellar：检测中…") }
+    LaunchedEffect(Unit) {
+        while (true) {
+            ShizukuManager.refresh()
+            shizukuStatus = when {
+                !ShizukuManager.available -> "Shizuku / Stellar：未安装或未启动。装好后可以让后台更不容易被系统清理。"
+                ShizukuManager.granted -> "Shizuku / Stellar：已授权，后台更稳。"
+                else -> "Shizuku / Stellar：已连接，等待授权。"
+            }
+            delay(1500L)
+        }
+    }
+
+    LaunchedEffect(ui.ready, initialized) {
+        if (ui.ready && !initialized) {
+            nameDraft = ui.deviceName
+            repoDraft = ui.repo
+            tokenDraft = ui.token
+            apiDraft = ui.apiBase
+            serviceDraft = ui.service.ifEmpty { "gitee" }
+            notifyOn = ui.notifyOn
+            guardOn = ui.guardOn
+            hideTaskOn = ui.hideTaskOn
+            manualAddrs = Core.savedPeers().joinToString("\n")
+            initialized = true
+        }
+    }
 
     fun showMessage(msg: String) {
         scope.launch { snackbar.showSnackbar(msg) }
@@ -175,39 +159,42 @@ fun SettingsScreen(
         }
     }
 
-    /** 保存设备名 + 同步服务。 */
+    /** 保存设备名 + 同步服务（后台进程负责写 prefs、重发会合文件）。 */
     fun saveSyncConfig() {
-        Rendezvous.saveDeviceName(nameDraft)
-        Rendezvous.save(serviceDraft, repoDraft, tokenDraft, apiDraft)
-        val problem = Rendezvous.configProblem()
-        if (problem != null) {
-            showMessage(problem)
-        } else {
-            Rendezvous.syncNow()
-            showMessage("已保存，正在同步…")
-        }
+        Remote.saveDeviceName(nameDraft)
+        val problem = Remote.saveConfig(serviceDraft, repoDraft, tokenDraft, apiDraft)
+        showMessage(if (problem == null) "已保存，正在同步…" else problem)
     }
 
-    /** 与旧设置页一致的「保存并应用」逻辑。 */
+    /**
+     * 保存开关并应用。Shizuku / Stellar 的命令与 shell 守护必须在界面主进程执行
+     * （ShizukuProvider 注册在主进程），否则后台 :net 进程里拿不到 Shizuku 的 binder，
+     * 会一直误报“未安装或未启动”。
+     */
     fun applyKeepAlive() {
-        Core.saveShowNotification(notifyOn)
-        Core.saveGuardEnabled(guardOn)
-        Core.saveHideFromRecents(hideTaskOn)
-        BackgroundVisibility.apply(context, Core.hideFromRecents)
-
         ShizukuManager.refresh()
         val useShizuku = ShizukuManager.available && ShizukuManager.granted
-        Core.saveMode(if (useShizuku) Core.MODE_SHIZUKU else Core.MODE_BASIC)
-        if (useShizuku) {
-            val ok = ShizukuManager.applyKeepAlive(context.packageName)
-            Core.log("Shizuku 强化保活成功 $ok/3 条")
-            if (Core.guardEnabled) ShizukuManager.startShellGuard(context.packageName)
-            else ShizukuManager.stopShellGuard()
-        } else {
-            ShizukuManager.stopShellGuard()
-        }
-        RoamService.start(context)
-        showMessage("已应用")
+        Remote.applyKeepAlive(notifyOn, guardOn, hideTaskOn, useShizuku)
+        Thread({
+            try {
+                if (useShizuku) {
+                    val ok = ShizukuManager.applyKeepAlive(context.applicationContext.packageName)
+                    if (guardOn) ShizukuManager.startShellGuard(context.applicationContext.packageName)
+                    else ShizukuManager.stopShellGuard()
+                } else {
+                    ShizukuManager.stopShellGuard()
+                }
+            } catch (_: Throwable) {
+            }
+        }, "shizuku-apply").start()
+        val miui = Build.MANUFACTURER.contains("Xiaomi", true) ||
+            Build.MANUFACTURER.contains("Redmi", true) ||
+            Build.BRAND.contains("Redmi", true) ||
+            Build.BRAND.contains("Xiaomi", true)
+        showMessage(
+            if (miui) "已应用；请在系统应用设置里确认「自启动」已打开，省电策略选「无限制」"
+            else "已应用"
+        )
     }
 
     fun openBatterySettings() {
@@ -226,23 +213,22 @@ fun SettingsScreen(
         }
     }
 
+    fun openAppSystemSettings() {
+        try {
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${context.packageName}")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (_: Exception) {
+            showMessage("当前系统没有提供该设置页")
+        }
+    }
+
     fun manualLink() {
-        val engine = Core.engine
-        if (engine == null) {
-            showMessage("服务还没就绪，请稍候")
-            return
-        }
-        val hosts = manualAddrs.split(Regex("[\\s,;]+"))
-            .map { it.trim().removeSurrounding("[", "]").trim() }
-            .filter { it.isNotEmpty() }
-        if (hosts.isEmpty()) {
-            showMessage("先填对方地址")
-            return
-        }
-        engine.setPeers(hosts)
-        Core.savePeers(hosts)
-        Core.tcpChat?.retryNow()
-        showMessage("已开始连接")
+        val err = Remote.manualLink(manualAddrs)
+        showMessage(err ?: "已开始连接")
     }
 
     Scaffold(
@@ -296,15 +282,19 @@ fun SettingsScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = "改完名字要重新让对方扫一次码，对方才会看到新名字。",
+                        text = "改完保存后会自动同步给对方并等待对方确认，不用重新扫码。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(12.dp))
                     Button(
                         onClick = {
-                            Rendezvous.saveDeviceName(nameDraft)
-                            showMessage(if (nameDraft.isBlank()) "昵称不能为空" else "昵称已保存，正在同步给对方")
+                            if (nameDraft.isBlank()) {
+                                showMessage("昵称不能为空")
+                            } else {
+                                Remote.saveDeviceName(nameDraft)
+                                showMessage("昵称已保存，正在同步给对方")
+                            }
                         },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -335,14 +325,14 @@ fun SettingsScreen(
                     Spacer(Modifier.height(12.dp))
                     SegmentedSelector(
                         options = listOf(
-                            Rendezvous.SERVICE_GITEE to "Gitee",
-                            Rendezvous.SERVICE_GITHUB to "GitHub",
-                            Rendezvous.SERVICE_CUSTOM to "自建 Gitea"
+                            "gitee" to "Gitee",
+                            "github" to "GitHub",
+                            "custom" to "自建 Gitea"
                         ),
                         selected = serviceDraft,
                         onSelect = { serviceDraft = it }
                     )
-                    if (serviceDraft == Rendezvous.SERVICE_CUSTOM) {
+                    if (serviceDraft == "custom") {
                         Spacer(Modifier.height(12.dp))
                         SettingField(
                             label = "API Base URL",
@@ -391,9 +381,9 @@ fun SettingsScreen(
                     val problem = ui.configProblem
                     Spacer(Modifier.height(12.dp))
                     Text(
-                        text = if (problem == null) "配置完整" else "配置问题：$problem",
+                        text = if (problem.isEmpty()) "配置完整" else "配置问题：$problem",
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (problem == null) MaterialTheme.colorScheme.primary
+                        color = if (problem.isEmpty()) MaterialTheme.colorScheme.primary
                         else MaterialTheme.colorScheme.error
                     )
                     Spacer(Modifier.height(4.dp))
@@ -422,6 +412,7 @@ fun SettingsScreen(
                         if (index > 0) ThinDivider(modifier = Modifier.padding(horizontal = 16.dp))
                         PeerManageRow(
                             row = peer,
+                            activePeerId = ui.activePeerId,
                             onDelete = { pendingDelete = peer }
                         )
                     }
@@ -450,7 +441,7 @@ fun SettingsScreen(
                     )
                     SwitchRow(
                         title = "显示常驻通知",
-                        subtitle = "最稳，但会占用一条通知",
+                        subtitle = "默认关闭；开启后会常驻一条低打扰通知，后台更稳",
                         checked = notifyOn,
                         onCheckedChange = { notifyOn = it }
                     )
@@ -461,14 +452,28 @@ fun SettingsScreen(
                         onCheckedChange = { hideTaskOn = it }
                     )
                     Text(
-                        text = ui.shizukuText,
+                        text = "后台自检：" + (if (ui.serviceAlive) "后台服务运行中" else "后台服务未运行") +
+                            " · 最后收包：${ui.lastHeardAgo.ifEmpty { "暂无" }}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (ui.serviceAlive) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.error
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = ui.keepDetail,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = shizukuStatus,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(bottom = 12.dp)
                     )
                 }
                 ThinDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                ActionRow(title = "请求 Shizuku 授权", subtitle = "授权后可获得更稳的后台") {
+                ActionRow(title = "请求 Shizuku / Stellar 授权", subtitle = "授权后可在 shell 侧常驻守护，后台更稳") {
                     ShizukuManager.requestPermission()
                     scope.launch {
                         delay(1500)
@@ -477,8 +482,15 @@ fun SettingsScreen(
                     showMessage("已发起授权请求，请在弹出的窗口里确认")
                 }
                 ThinDivider(modifier = Modifier.padding(horizontal = 16.dp))
-                ActionRow(title = "加入电池白名单", subtitle = "减少系统对后台的限制") {
+                ActionRow(title = "加入电池白名单", subtitle = "可选：减少系统对后台的限制") {
                     openBatterySettings()
+                }
+                ThinDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                ActionRow(
+                    title = "系统应用设置（自启动 / 后台运行）",
+                    subtitle = "小米/红米：打开「自启动」并点「知道了」，省电策略选「无限制」；否则退到后台会被系统冻结"
+                ) {
+                    openAppSystemSettings()
                 }
                 Spacer(Modifier.height(12.dp))
                 Button(
@@ -594,10 +606,10 @@ fun SettingsScreen(
             text = { Text("只删这一位，其他好友不受影响。聊天记录会保留，重新扫码就能再连上。") },
             confirmButton = {
                 TextButton(onClick = {
-                    val ok = Rendezvous.removePeer(peer.deviceId)
+                    val ok = Remote.removePeer(peer.deviceId)
                     pendingDelete = null
                     showMessage(if (ok) "已删除「${peer.name}」" else "删除失败")
-                    Rendezvous.syncNow()
+                    Remote.syncNow()
                 }) { Text("删除") }
             },
             dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } },
@@ -612,8 +624,7 @@ fun SettingsScreen(
             text = { Text("清除后需要重新互相扫码才能聊天。") },
             confirmButton = {
                 TextButton(onClick = {
-                    Rendezvous.clearPeers()
-                    Core.log("已清除所有好友")
+                    Remote.clearPeers()
                     clearConfirm = false
                     showMessage("已清除所有好友")
                 }) { Text("清除") }
@@ -713,7 +724,7 @@ private fun ActionRow(
 
 /** 好友管理一行：名称 + 仓库 + 真实状态 + 删除。 */
 @Composable
-private fun PeerManageRow(row: SettingsPeerRow, onDelete: () -> Unit) {
+private fun PeerManageRow(row: SettingsPeerData, activePeerId: String, onDelete: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -722,7 +733,7 @@ private fun PeerManageRow(row: SettingsPeerRow, onDelete: () -> Unit) {
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = if (row.deviceId == Core.activePeerId) "${row.name}（当前聊天）" else row.name,
+                text = if (row.deviceId == activePeerId) "${row.name}（当前聊天）" else row.name,
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,

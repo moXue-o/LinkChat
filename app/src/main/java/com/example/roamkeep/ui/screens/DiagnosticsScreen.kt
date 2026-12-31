@@ -33,8 +33,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.roamkeep.Core
-import com.example.roamkeep.Rendezvous
+import com.example.roamkeep.Remote
 import com.example.roamkeep.ui.components.InfoRow
 import com.example.roamkeep.ui.components.SectionCard
 import com.example.roamkeep.ui.components.SectionTitle
@@ -42,7 +41,6 @@ import com.example.roamkeep.ui.components.ThinDivider
 import com.example.roamkeep.ui.components.toneColor
 import com.example.roamkeep.ui.state.DiagnosticsUi
 import com.example.roamkeep.ui.state.StatusTone
-import com.example.roamkeep.ui.state.buildDiagnosticsUi
 import com.example.roamkeep.ui.state.rememberPolledState
 import com.example.roamkeep.ui.theme.JetchatDimens
 import kotlinx.coroutines.Dispatchers
@@ -60,7 +58,7 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
         intervalMs = 2000L,
         dispatcher = Dispatchers.IO
     ) {
-        buildDiagnosticsUi()
+        Remote.diagnosticsUi()
     }
     val clipboard = LocalClipboardManager.current
     val snackbar = remember { SnackbarHostState() }
@@ -134,10 +132,10 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
                 ) {
                     SectionTitle(text = "日志", modifier = Modifier.weight(1f).padding(horizontal = 8.dp))
                     TextButton(onClick = {
-                        clipboard.setText(AnnotatedString(sanitizedLogs()))
+                        clipboard.setText(AnnotatedString(Remote.logs()))
                         scope.launch { snackbar.showSnackbar("日志已复制") }
                     }) { Text("复制") }
-                    TextButton(onClick = { Core.clearLog() }) { Text("清空") }
+                    TextButton(onClick = { Remote.clearLog() }) { Text("清空") }
                 }
             }
 
@@ -171,9 +169,4 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
     }
 }
 
-/** 复制日志前脱敏：把访问令牌替换掉，避免泄露到剪贴板/聊天里。 */
-private fun sanitizedLogs(): String {
-    val text = Core.logSnapshot()
-    val token = Rendezvous.token
-    return if (token.isNotBlank()) text.replace(token, "***") else text
-}
+

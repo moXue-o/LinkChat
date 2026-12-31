@@ -48,16 +48,35 @@
             </intent-filter>
         </activity>
 
+        <!-- 给 shell 守护（Shizuku / Stellar）用的透明拉起入口：不显示界面、不进最近任务 -->
+        <activity
+            android:name=".ReviveActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- 后台网络/会合/消息/通知全部跑在独立的 :net 进程，界面进程退出也不影响它 -->
+        <!-- exported=true 仅为了让 ADB / Shizuku / Stellar 的 shell 守护能拉起它（不接受外部参数控制数据） -->
         <service
             android:name=".RoamService"
-            android:exported="false"
+            android:exported="true"
+            android:process=":net"
+            android:stopWithTask="false"
             android:foregroundServiceType="dataSync" />
 
-        <!-- 独立进程里的守护服务：与主服务互相拉起 -->
+        <!-- 独立进程里的守护服务：与后台服务互相拉起 -->
         <service
             android:name=".GuardService"
             android:exported="false"
             android:process=":guard" />
+
+        <!-- 参考 Stellar 的周期自启：JobScheduler 持久任务，定期确认 :net 服务存活 -->
+        <service
+            android:name=".EnsureAliveJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:process=":net" />
 
         <receiver
             android:name=".BootReceiver"
@@ -66,17 +85,23 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
 
+        <!-- 通知栏直接回复：必须和聊天/密钥在同一个后台进程 -->
         <receiver
             android:name=".ReplyReceiver"
+            android:process=":net"
             android:exported="false" />
 
         <receiver
             android:name=".WatchdogReceiver"
             android:enabled="true"
             android:exported="false" />
+
+
 
         <!-- 把收到的图片/文件交给系统应用打开 -->
         <provider

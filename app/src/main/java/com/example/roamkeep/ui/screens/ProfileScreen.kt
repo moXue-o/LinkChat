@@ -57,6 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.roamkeep.AvatarStore
+import com.example.roamkeep.Remote
 import com.example.roamkeep.ui.components.EntryRow
 import com.example.roamkeep.ui.components.InfoRow
 import com.example.roamkeep.ui.components.InitialAvatar
@@ -65,7 +66,6 @@ import com.example.roamkeep.ui.components.SectionCard
 import com.example.roamkeep.ui.components.SectionTitle
 import com.example.roamkeep.ui.components.ThinDivider
 import com.example.roamkeep.ui.components.toneColor
-import com.example.roamkeep.ui.state.buildProfileUi
 import com.example.roamkeep.ui.state.rememberPolledState
 import com.example.roamkeep.ui.util.APACHE_LICENSE_NAME
 import com.example.roamkeep.ui.util.APACHE_LICENSE_NOTICE
@@ -88,7 +88,7 @@ fun ProfileScreen(
     onOpenFriends: () -> Unit
 ) {
     val context = LocalContext.current
-    val ui = rememberPolledState(key = "profile", intervalMs = 1500L) { buildProfileUi() }
+    val ui = rememberPolledState(key = "profile", intervalMs = 1500L) { Remote.profileUi() }
     var licenseOpen by remember { mutableStateOf(false) }
     val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
