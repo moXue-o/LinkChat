@@ -45,7 +45,7 @@ object Notifier {
         )
     }
 
-    fun incoming(ctx: Context, name: String, text: String) {
+    fun incoming(ctx: Context, name: String, text: String, peerId: String = "") {
         if (Build.VERSION.SDK_INT >= 33 &&
             ctx.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
             != android.content.pm.PackageManager.PERMISSION_GRANTED
@@ -59,6 +59,7 @@ object Notifier {
 
         val open = Intent(ctx, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (peerId.isNotEmpty()) putExtra("peerId", peerId)
         }
         val contentPi = PendingIntent.getActivity(
             ctx, id, open,
@@ -68,6 +69,7 @@ object Notifier {
         val replyIntent = Intent(ctx, ReplyReceiver::class.java)
             .putExtra("nid", id)
             .putExtra("name", name)
+            .putExtra("peerId", peerId)
         val replyPi = PendingIntent.getBroadcast(
             ctx, id, replyIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE

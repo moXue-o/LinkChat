@@ -23,7 +23,9 @@ data class ConversationUi(
     val hasMessage: Boolean,
     val failed: Boolean,
     /** 对方头像（base64 JPEG），空表示用首字母 */
-    val avatar: String = ""
+    val avatar: String = "",
+    /** 该好友当前是否在线（多对端：每一位好友各自判断，不只看当前会话） */
+    val online: Boolean = false
 )
 
 /** 抽屉数据：当前好友 + 会话列表（有消息的按时间倒序，其余保持好友原始顺序）。 */
@@ -91,8 +93,12 @@ fun buildDrawerUi(): DrawerUi {
     val peers = Rendezvous.peersSnapshot()
     val withMessage = ArrayList<ConversationUi>(peers.size)
     val withoutMessage = ArrayList<ConversationUi>(peers.size)
+    val engine = Core.engine
     for (p in peers) {
         val last = Chat.lastOf(p.deviceId)
+        // 多对端：每位好友按自己的 UDP 链路是否在线判断；当前会话若是 TCP 直连也算在线
+        val online = (engine != null && engine.isOnline(p.deviceId)) ||
+            (p.deviceId == Core.activePeerId && Core.tcpOk)
         val conv = ConversationUi(
             peerId = p.deviceId,
             name = p.name,
@@ -101,7 +107,8 @@ fun buildDrawerUi(): DrawerUi {
             at = last?.at ?: 0L,
             hasMessage = last != null,
             failed = last != null && last.mine && !last.ok,
-            avatar = p.avatarB64
+            avatar = p.avatarB64,
+            online = online
         )
         if (last != null) withMessage.add(conv) else withoutMessage.add(conv)
     }

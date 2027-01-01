@@ -70,9 +70,6 @@ import com.example.roamkeep.ui.state.rememberPolledState
 import com.example.roamkeep.ui.util.APACHE_LICENSE_NAME
 import com.example.roamkeep.ui.util.APACHE_LICENSE_NOTICE
 import com.example.roamkeep.ui.util.toast
-import com.example.roamkeep.ui.theme.Blue30
-import com.example.roamkeep.ui.theme.Blue40
-import com.example.roamkeep.ui.theme.DarkBlue40
 import com.example.roamkeep.ui.theme.JetchatDimens
 
 /**
@@ -162,7 +159,7 @@ fun ProfileScreen(
                         .clip(RoundedCornerShape(28.dp))
                         .background(
                             Brush.linearGradient(
-                                colors = listOf(Blue40, DarkBlue40, Blue30)
+                                colors = listOf(Color(0xFF7D9BB3), Color(0xFF4E718B), Color(0xFF3E5F78))
                             )
                         )
                 ) {
@@ -220,7 +217,7 @@ fun ProfileScreen(
                                 Icon(
                                     imageVector = Icons.Filled.PhotoCamera,
                                     contentDescription = "更换头像",
-                                    tint = Blue40,
+                                    tint = Color(0xFF4E718B),
                                     modifier = Modifier.size(14.dp)
                                 )
                             }
@@ -322,6 +319,8 @@ fun ProfileScreen(
             }
 
             Spacer(Modifier.height(JetchatDimens.spaceXl))
+            // 给底部悬浮胶囊导航让出的滚动留白（原先由 NavHost 外层 padding 提供）
+            Spacer(Modifier.height(96.dp))
         }
     }
 

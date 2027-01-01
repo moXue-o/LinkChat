@@ -3,4 +3,8 @@
     <files-path
         name="media"
         path="media/" />
+    <!-- 加号“照相”调用系统相机时的临时输出文件 -->
+    <cache-path
+        name="camera"
+        path="camera/" />
 </paths>

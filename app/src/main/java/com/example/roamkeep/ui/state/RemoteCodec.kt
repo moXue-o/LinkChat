@@ -45,7 +45,15 @@ data class FriendUi(
     val repo: String,
     val status: String,
     val bad: Boolean,
-    val avatar: String = ""
+    val avatar: String = "",
+    /** 多对端：这位好友当前是否在线 */
+    val online: Boolean = false,
+    /** 对方使用的会合同步平台（gitee / github / custom / 自建 URL） */
+    val service: String = "",
+    /** 对方最近一次对端地址（带端口或主机名） */
+    val addr: String = "",
+    /** 最近一次收到该好友的包距今多久（如“5 秒前”） */
+    val lastHeardAgo: String = ""
 )
 
 /** 交友配对需要的本机当前配置。 */
@@ -162,6 +170,7 @@ fun ConversationUi.toWire(): JSONObject = JSONObject().apply {
     put("hasMessage", hasMessage)
     put("failed", failed)
     put("avatar", avatar)
+    put("online", online)
 }
 
 fun DrawerUi.toWire(): String {
@@ -187,7 +196,8 @@ fun drawerUiOf(raw: String): DrawerUi? {
                     at = c.optLong("at"),
                     hasMessage = c.optBoolean("hasMessage"),
                     failed = c.optBoolean("failed"),
-                    avatar = c.optString("avatar")
+                    avatar = c.optString("avatar"),
+                    online = c.optBoolean("online")
                 )
             )
         }
@@ -362,6 +372,10 @@ fun FriendUi.toWire(): JSONObject = JSONObject().apply {
     put("status", status)
     put("bad", bad)
     put("avatar", avatar)
+    put("online", online)
+    put("service", service)
+    put("addr", addr)
+    put("lastHeardAgo", lastHeardAgo)
 }
 
 fun friendsOf(raw: String): List<FriendUi> {
@@ -378,7 +392,11 @@ fun friendsOf(raw: String): List<FriendUi> {
                     repo = o.optString("repo"),
                     status = o.optString("status"),
                     bad = o.optBoolean("bad"),
-                    avatar = o.optString("avatar")
+                    avatar = o.optString("avatar"),
+                    online = o.optBoolean("online"),
+                    service = o.optString("service"),
+                    addr = o.optString("addr"),
+                    lastHeardAgo = o.optString("lastHeardAgo")
                 )
             )
         }

@@ -1,0 +1,23 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="30dp"
+    android:height="27dp"
+    android:viewportWidth="672"
+    android:viewportHeight="600">
+    <!-- 还原自 agora.json 里最终 A_rect 图标：非闭合气泡 + 尾巴 + 三个圆点 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M516,562 L348,420 H164 A130,130 0 0,1 34,290 V170 A130,130 0 0,1 164,40 H508 A130,130 0 0,1 638,170 V290 A130,130 0 0,1 508,420"
+        android:strokeColor="#FF000000"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="48" />
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M179,240 a36,36 0 1,0 72,0 a36,36 0 1,0 -72,0" />
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M300,240 a36,36 0 1,0 72,0 a36,36 0 1,0 -72,0" />
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M420,240 a36,36 0 1,0 72,0 a36,36 0 1,0 -72,0" />
+</vector>

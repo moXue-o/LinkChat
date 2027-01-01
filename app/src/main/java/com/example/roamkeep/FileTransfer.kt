@@ -69,7 +69,8 @@ object FileTransfer {
         val chunk: Int,
         val total: Int,
         val file: File,
-        val raf: RandomAccessFile
+        val raf: RandomAccessFile,
+        val peerId: String
     ) {
         val got = HashSet<Int>()
         var lastPct = -1
@@ -82,7 +83,8 @@ object FileTransfer {
         val msgId: Long,
         val file: File,
         val chunk: Int,
-        val total: Int
+        val total: Int,
+        val peerId: String
     ) {
         var rounds = 0
         @Volatile var done = false
@@ -196,39 +198,50 @@ object FileTransfer {
 
     // ---------------- 发送入口 ----------------
 
-    /** 选完图片/文件后调用：优先 TCP，建不起来就走 UDP。 */
+    /** 选完图片/文件后调用：优先 TCP，建不起来就走 UDP（发送目标在开始时固定为当前聊天好友）。 */
     fun sendAsync(ctx: Context, uri: Uri) {
+        val peerId = Core.activePeerId
+        if (peerId.isEmpty()) {
+            Core.log("文件没发出去：先添加好友并打开他的会话")
+            return
+        }
         Thread({
             val tcp = Core.tcpChat
             if (tcp != null && tcp.connected) {
-                sendTcp(ctx.applicationContext, uri, tcp)
+                sendTcp(ctx.applicationContext, uri, tcp, peerId)
                 return@Thread
             }
             val engine = Core.engine
-            if (engine == null || !engine.hasPeer()) {
+            if (engine == null || !engine.hasPeer(peerId)) {
                 Core.log("文件没发出去：当前没有可用的连接")
                 return@Thread
             }
-            sendUdp(ctx.applicationContext, uri)
+            sendUdp(ctx.applicationContext, uri, peerId)
         }, "file-send").start()
     }
 
     // ---------------- TCP 发送 ----------------
 
-    private fun sendTcp(ctx: Context, uri: Uri, link: TcpChat) {
-        if (!Secure.hasChatKey()) {
+    private fun sendTcp(ctx: Context, uri: Uri, link: TcpChat, peerId: String) {
+        if (!Secure.hasKeyFor(peerId)) {
             Core.log("文件没发出去：还没有会话密钥")
             return
         }
         val p = prepare(ctx, uri) ?: return
         if (p.size > MAX_BYTES) {
-            val id = Chat.addFile(true, p.kind, p.display, "", p.size, state = "超过 100MB，没有发出")
+            val id = Chat.addFile(
+                true, p.kind, p.display, "", p.size,
+                state = "超过 100MB，没有发出", peerId = peerId
+            )
             Chat.setFileState(id, "超过 100MB，没有发出", ok = false)
             p.file.delete()
             return
         }
 
-        val msgId = Chat.addFile(true, p.kind, p.display, p.file.absolutePath, p.size, "发送中 0%")
+        val msgId = Chat.addFile(
+            true, p.kind, p.display, p.file.absolutePath, p.size, "发送中 0%",
+            peerId = peerId
+        )
         Core.log("开始发送「${p.display}」（${humanSize(p.size)}）")
         val nameB64 = Base64.encodeToString(p.display.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         if (!link.sendRaw("$TAG_FILE${p.tid}|$nameB64|${p.size}|${p.kind}")) {
@@ -278,13 +291,13 @@ object FileTransfer {
 
     // ---------------- UDP 发送 ----------------
 
-    private fun sendUdp(ctx: Context, uri: Uri) {
+    private fun sendUdp(ctx: Context, uri: Uri, peerId: String) {
         val engine = Core.engine
-        if (engine == null || !engine.hasPeer()) {
+        if (engine == null || !engine.hasPeer(peerId)) {
             Core.log("文件没发出去：还没连上对方")
             return
         }
-        if (!Secure.hasChatKey()) {
+        if (!Secure.hasKeyFor(peerId)) {
             Core.log("文件没发出去：还没有会话密钥")
             return
         }
@@ -292,7 +305,7 @@ object FileTransfer {
         if (p.size > UDP_MAX) {
             val id = Chat.addFile(
                 true, p.kind, p.display, p.file.absolutePath, p.size,
-                state = "文件太大，单个最多 10MB", via = "UDP"
+                state = "文件太大，单个最多 10MB", via = "UDP", peerId = peerId
             )
             Chat.setFileState(id, "文件太大，单个最多 10MB", ok = false)
             return
@@ -301,15 +314,15 @@ object FileTransfer {
         val total = ((p.size + UDP_CHUNK - 1) / UDP_CHUNK).toInt()
         val msgId = Chat.addFile(
             true, p.kind, p.display, p.file.absolutePath, p.size,
-            state = "发送中 0%", via = "UDP"
+            state = "发送中 0%", via = "UDP", peerId = peerId
         )
         val nameB64 = Base64.encodeToString(p.display.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
         val meta = "$U_META${p.tid}|$nameB64|${p.size}|${p.kind}|$UDP_CHUNK|$total"
-        if (!engine.sendPacket(meta)) {
+        if (!engine.sendPacket(meta, peerId)) {
             failTcp(msgId, "还没连上对方，没发出去")
             return
         }
-        val tx = UdpTx(p.tid, msgId, p.file, UDP_CHUNK, total)
+        val tx = UdpTx(p.tid, msgId, p.file, UDP_CHUNK, total, peerId)
         udpTx[p.tid] = tx
         Core.log("开始用 UDP 发送「${p.display}」（${humanSize(p.size)}，$total 块）")
 
@@ -320,8 +333,8 @@ object FileTransfer {
                 while (idx < total) {
                     val n = input.read(buf)
                     if (n <= 0) break
-                    val enc = Secure.encryptBytes(buf.copyOf(n)) ?: break
-                    if (!engine.sendPacket("$U_DATA${p.tid}|$idx|$enc")) {
+                    val enc = Secure.encryptBytesForPeer(peerId, buf.copyOf(n)) ?: break
+                    if (!engine.sendPacket("$U_DATA${p.tid}|$idx|$enc", peerId)) {
                         failUdpTx(tx, "连接断了，发送中断")
                         return
                     }
@@ -336,7 +349,7 @@ object FileTransfer {
             return
         }
 
-        engine.sendPacket("$U_END${p.tid}")
+        engine.sendPacket("$U_END${p.tid}", peerId)
         Chat.setFileState(msgId, "等待对方确认…", save = false)
         val deadline = System.currentTimeMillis() + UDP_WAIT_MS
         while (!tx.done && !tx.failed && System.currentTimeMillis() < deadline) {
@@ -468,19 +481,27 @@ object FileTransfer {
 
     // ---------------- UDP 接收 ----------------
 
-    /** RoamEngine 收到 FM/FD/FE/FN/FO 帧时转进来。 */
-    fun onUdp(text: String) {
+    /** RoamEngine 收到 FM/FD/FE/FN/FO 帧时转进来；fromPeerId 是按来源地址识别出的好友。 */
+    fun onUdp(text: String, fromPeerId: String = "") {
         when {
-            text.startsWith(U_META) -> onUdpMeta(text.removePrefix(U_META))
+            text.startsWith(U_META) -> onUdpMeta(text.removePrefix(U_META), fromPeerId)
             text.startsWith(U_DATA) -> onUdpData(text.removePrefix(U_DATA))
             text.startsWith(U_END) -> onUdpEnd(text.removePrefix(U_END).trim())
-            text.startsWith(U_NACK) -> onUdpNack(text.removePrefix(U_NACK))
-            text.startsWith(U_OK) -> onUdpOk(text.removePrefix(U_OK).trim())
+            text.startsWith(U_NACK) -> onUdpNack(text.removePrefix(U_NACK), fromPeerId)
+            text.startsWith(U_OK) -> onUdpOk(text.removePrefix(U_OK).trim(), fromPeerId)
         }
     }
 
-    private fun onUdpMeta(body: String) {
+    private fun onUdpMeta(body: String, fromPeerId: String) {
         val ctx = Core.appContext ?: return
+        if (fromPeerId.isEmpty()) {
+            Core.log("收到未知来源的 UDP 文件，已忽略")
+            return
+        }
+        if (udpRx.size >= 8) {
+            Core.log("同时接收的 UDP 文件太多，已拒绝新文件")
+            return
+        }
         val p = body.split("|", limit = 6)
         if (p.size < 6) return
         val tid = p[0]
@@ -511,9 +532,9 @@ object FileTransfer {
         }
         val msgId = Chat.addFile(
             false, kind, display, dst.absolutePath, size,
-            state = "接收中 0%", via = "UDP"
+            state = "接收中 0%", via = "UDP", peerId = fromPeerId
         )
-        udpRx[tid] = UdpRx(tid, msgId, size, chunk, total, dst, raf)
+        udpRx[tid] = UdpRx(tid, msgId, size, chunk, total, dst, raf, fromPeerId)
         Core.log("对方开始用 UDP 发「$display」（${humanSize(size)}，$total 块）")
     }
 
@@ -525,7 +546,10 @@ object FileTransfer {
         val idx = p[1].toIntOrNull() ?: return
         if (idx < 0 || idx >= rec.total) return
         if (rec.got.contains(idx)) return
-        val bytes = Secure.decryptBytes(p[2]) ?: return
+        // 用每位好友各自的密钥尝试解密；解出的好友必须和该文件头登记的一致
+        val dec = Secure.decryptBytesForPeer(p[2]) ?: return
+        val (keyPeer, bytes) = dec
+        if (keyPeer != rec.peerId) return
         try {
             rec.raf.seek(idx.toLong() * rec.chunk)
             rec.raf.write(bytes)
@@ -561,7 +585,7 @@ object FileTransfer {
             // 一包别塞太多：IPv6 上超过 MTU 会被分片，容易整包丢掉
             if (missing.size >= 120) break
         }
-        Core.engine?.sendPacket("$U_NACK$tid|" + missing.joinToString(","))
+        Core.engine?.sendPacket("$U_NACK$tid|" + missing.joinToString(","), rec.peerId)
         Chat.setFileState(
             rec.msgId,
             "接收中 ${rec.got.size * 100 / rec.total}%",
@@ -577,7 +601,7 @@ object FileTransfer {
         } catch (_: Exception) {
         }
         Chat.setFileState(rec.msgId, "")
-        Core.engine?.sendPacket("$U_OK${rec.tid}")
+        Core.engine?.sendPacket("$U_OK${rec.tid}", rec.peerId)
         Core.log("已收到文件「${rec.file.name}」")
     }
 
@@ -594,10 +618,11 @@ object FileTransfer {
 
     // ---------------- 补包与确认（发送方） ----------------
 
-    private fun onUdpNack(body: String) {
+    private fun onUdpNack(body: String, fromPeerId: String) {
         val p = body.split("|", limit = 2)
         if (p.size < 2) return
         val tx = udpTx[p[0]] ?: return
+        if (fromPeerId.isNotEmpty() && tx.peerId != fromPeerId) return
         if (tx.done || tx.failed || tx.busy) return
         tx.rounds++
         if (tx.rounds > UDP_MAX_ROUNDS) {
@@ -624,12 +649,12 @@ object FileTransfer {
                     val buf = ByteArray(n)
                     raf.seek(offset)
                     raf.readFully(buf)
-                    val enc = Secure.encryptBytes(buf) ?: return
-                    if (!engine.sendPacket("$U_DATA${tx.tid}|$i|$enc")) return
+                    val enc = Secure.encryptBytesForPeer(tx.peerId, buf) ?: return
+                    if (!engine.sendPacket("$U_DATA${tx.tid}|$i|$enc", tx.peerId)) return
                     Thread.sleep(UDP_SEND_GAP_MS)
                 }
             }
-            engine.sendPacket("$U_END${tx.tid}")
+            engine.sendPacket("$U_END${tx.tid}", tx.peerId)
         } catch (e: Exception) {
             Core.log("补发失败：${e.message}")
         } finally {
@@ -637,8 +662,10 @@ object FileTransfer {
         }
     }
 
-    private fun onUdpOk(tid: String) {
-        val tx = udpTx.remove(tid) ?: return
+    private fun onUdpOk(tid: String, fromPeerId: String) {
+        val tx = udpTx[tid] ?: return
+        if (fromPeerId.isNotEmpty() && tx.peerId != fromPeerId) return
+        udpTx.remove(tid)
         tx.done = true
         Chat.setFileState(tx.msgId, "")
         Core.log("对方已收全「${tx.file.name}」")

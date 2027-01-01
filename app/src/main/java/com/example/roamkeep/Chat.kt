@@ -119,7 +119,13 @@ object Chat {
 
     // ---------------- 收发 ----------------
 
-    fun add(mine: Boolean, text: String, via: String, ok: Boolean = true) {
+    fun add(
+        mine: Boolean,
+        text: String,
+        via: String,
+        ok: Boolean = true,
+        peerId: String = Core.activePeerId
+    ) {
         addMsg(
             ChatMsg(
                 id = ids.incrementAndGet(),
@@ -128,7 +134,7 @@ object Chat {
                 via = via,
                 at = System.currentTimeMillis(),
                 ok = ok,
-                peerId = Core.activePeerId
+                peerId = peerId
             )
         )
     }
@@ -141,7 +147,8 @@ object Chat {
         path: String,
         size: Long,
         state: String = "",
-        via: String = "TCP"
+        via: String = "TCP",
+        peerId: String = Core.activePeerId
     ): Long {
         val label = if (kind == KIND_IMAGE) "图片" else name.ifEmpty { "文件" }
         val m = ChatMsg(
@@ -151,7 +158,7 @@ object Chat {
             via = via,
             at = System.currentTimeMillis(),
             ok = true,
-            peerId = Core.activePeerId,
+            peerId = peerId,
             kind = kind,
             name = name,
             path = path,
@@ -169,7 +176,7 @@ object Chat {
         }
         version++
         persist()
-        if (!m.mine && shouldNotify()) notifyIncoming(m.text)
+        if (!m.mine && shouldNotify()) notifyIncoming(m.text, m.peerId)
     }
 
     /**
@@ -240,11 +247,11 @@ object Chat {
         }
     }
 
-    /** 后台收到消息：弹一条可回复的通知。 */
-    fun notifyIncoming(text: String) {
+    /** 后台收到消息：弹一条可回复的通知（按实际发送好友显示名字与快捷回复目标）。 */
+    fun notifyIncoming(text: String, peerId: String = Core.activePeerId) {
         val ctx = Core.appContext ?: return
-        val active = Rendezvous.peersSnapshot().firstOrNull { it.deviceId == Core.activePeerId }
-        Notifier.incoming(ctx, active?.name ?: "好友", text)
+        val peer = Rendezvous.peersSnapshot().firstOrNull { it.deviceId == peerId }
+        Notifier.incoming(ctx, peer?.name ?: "好友", text, peerId)
     }
 
     fun clear() {
@@ -253,36 +260,38 @@ object Chat {
         persist()
     }
 
-    /** 返回 null 表示已发出，否则返回给用户看的失败原因。 */
-    fun send(raw: String): String? {
+    /** 返回 null 表示已发出，否则返回给用户看的失败原因。peerId 为空时发给当前聊天好友。 */
+    fun send(raw: String, peerId: String = Core.activePeerId): String? {
         val text = raw.trim()
         if (text.isEmpty()) return null
-        if (!Secure.hasChatKey()) {
+        val pid = peerId.ifEmpty { Core.activePeerId }
+        if (!Secure.hasKeyFor(pid)) {
             return "还没配对：先和对方互扫会合码，消息才会加密发出"
         }
 
+        // TCP 直连只服务当前聊天好友；给其他好友发（比如通知栏快捷回复）走 UDP 多对端
         val link = Core.tcpChat
-        if (link != null && link.connected) {
+        if (pid == Core.activePeerId && link != null && link.connected) {
             if (link.send(text)) {
-                add(true, text, "TCP", true)
+                add(true, text, "TCP", true, pid)
                 return null
             }
             // TCP 这条连接其实已经死了：断开它，改走 UDP，别让消息卡死在这里
             link.dropBroken()
             val engine = Core.engine
-            if (engine != null && engine.hasPeer()) {
-                val ok = engine.sendMessage(text)
-                add(true, text, "UDP", ok)
+            if (engine != null && engine.hasPeer(pid)) {
+                val ok = engine.sendMessage(text, pid)
+                add(true, text, "UDP", ok, pid)
                 return if (ok) null else "发送失败：TCP 已断，UDP 也没能发出"
             }
-            add(true, text, "TCP", false)
+            add(true, text, "TCP", false, pid)
             return "TCP 连接已断开，正在重连，请稍后再发"
         }
 
         val engine = Core.engine ?: return "服务还没就绪，请稍候再试"
-        if (!engine.hasPeer()) return "还没连上对方：先粘贴对方地址，再点「开始连接」"
-        val ok = engine.sendMessage(text)
-        add(true, text, "UDP", ok)
+        if (!engine.hasPeer(pid)) return "还没连上对方：先粘贴对方地址，再点「开始连接」"
+        val ok = engine.sendMessage(text, pid)
+        add(true, text, "UDP", ok, pid)
         return if (ok) null else "发送失败（地址无效或消息过长）"
     }
 }

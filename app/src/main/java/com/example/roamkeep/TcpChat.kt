@@ -195,6 +195,9 @@ class TcpChat(private val port: Int = Core.PORT) {
             if (!running || socket != null) return
             val c = Socket()
             try {
+                // 移动网络多网络环境下，出站 TCP 也显式绑定当前默认网络，否则可能 ENETUNREACH
+                Core.appContext?.getSystemService(android.net.ConnectivityManager::class.java)
+                    ?.activeNetwork?.let { net -> runCatching { net.bindSocket(c) } }
                 c.connect(InetSocketAddress(InetAddress.getByName(h), port), CONNECT_TIMEOUT_MS)
             } catch (_: Exception) {
                 closeQuiet(c)

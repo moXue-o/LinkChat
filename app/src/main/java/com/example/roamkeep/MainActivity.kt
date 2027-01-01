@@ -1,6 +1,7 @@
 package com.example.roamkeep
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -8,6 +9,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import com.example.roamkeep.ui.navigation.JetchatApp
 
@@ -17,6 +21,14 @@ import com.example.roamkeep.ui.navigation.JetchatApp
  * 这里只负责初始化它们并挂上新的 Compose 界面。
  */
 class MainActivity : ComponentActivity() {
+
+    companion object {
+        /** 通知点击携带的好友设备号，用于直达对应聊天会话。 */
+        const val EXTRA_PEER_ID = "peerId"
+    }
+
+    /** 待处理的“从通知直达好友聊天页”请求；JetchatApp 处理后回调清空。 */
+    private var pendingPeerId by mutableStateOf<String?>(null)
 
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -34,10 +46,21 @@ class MainActivity : ComponentActivity() {
         ensureShellGuardIfPossible()
         requestNotificationPermissionIfNeeded()
 
+        pendingPeerId = intent?.getStringExtra(EXTRA_PEER_ID)?.takeIf { it.isNotEmpty() }
         setContent {
             // 主题由 JetchatApp 统一持有，设置页改主题可立即生效
-            JetchatApp()
+            JetchatApp(
+                pendingPeerId = pendingPeerId,
+                onPeerOpened = { pendingPeerId = null }
+            )
         }
+    }
+
+    /** App 已在运行时点了通知：复用当前 Activity，切到通知所属好友并进入聊天页。 */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        pendingPeerId = intent.getStringExtra(EXTRA_PEER_ID)?.takeIf { it.isNotEmpty() }
     }
 
     private val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())

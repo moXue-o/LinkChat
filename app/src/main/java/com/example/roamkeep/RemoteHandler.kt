@@ -162,15 +162,11 @@ object RemoteHandler {
     }
 
     private fun manualLink(raw: String): String? {
-        val engine = Core.engine ?: return "服务还没就绪，请稍候"
         val hosts = raw.split(Regex("[\\s,;]+"))
             .map { it.trim().removeSurrounding("[", "]").trim() }
             .filter { it.isNotEmpty() }
         if (hosts.isEmpty()) return "先填对方地址"
-        engine.setPeers(hosts)
-        Core.savePeers(hosts)
-        Core.tcpChat?.retryNow()
-        return null
+        return Rendezvous.setManualAddrs(hosts)
     }
 
     /**
@@ -235,21 +231,32 @@ object RemoteHandler {
 
     private fun friendsSnapshot(): JSONArray {
         val arr = JSONArray()
+        val engine = Core.engine
         for (p in Rendezvous.peersSnapshot()) {
+            // 多对端：按每位好友自己的 UDP 链路判断在线；当前会话若 TCP 直连也算在线
+            val online = (engine != null && engine.isOnline(p.deviceId)) ||
+                (p.deviceId == Core.activePeerId && Core.tcpOk)
             val status = when {
-                p.deviceId == Core.activePeerId && (Core.tcpOk || Core.stateOk) -> "已连接"
+                online -> "在线"
                 p.lastError.isNotEmpty() -> p.lastError
-                p.lastSeen > 0L -> "已配对"
-                else -> "已配对，等待第一次同步"
+                p.lastSeen > 0L -> "离线"
+                else -> "离线，等待下一次同步"
             }
+            val heardAt = engine?.lastHeard(p.deviceId) ?: 0L
+            val addr = p.lastAddrs.firstOrNull().orEmpty()
+                .ifEmpty { engine?.peerCandidates(p.deviceId)?.firstOrNull().orEmpty() }
             arr.put(
                 FriendUi(
                     deviceId = p.deviceId,
                     name = p.name,
                     repo = p.repo,
                     status = status,
-                    bad = p.lastError.isNotEmpty(),
-                    avatar = p.avatarB64
+                    bad = p.lastError.isNotEmpty() && !online,
+                    avatar = p.avatarB64,
+                    online = online,
+                    service = p.service,
+                    addr = addr,
+                    lastHeardAgo = if (heardAt > 0L) agoText(heardAt) else ""
                 ).toWire()
             )
         }

@@ -39,16 +39,33 @@ class Peer(
         put("secret", secret)
         put("deviceId", deviceId)
         put("name", name)
+        put("addrs", JSONArray(lastAddrs))
+        // 缓存对方头像，冷启动/后台进程重启后可以直接显示，不用等会合仓库读回来
+        if (avatarB64.isNotEmpty()) put("avatar", avatarB64)
     }
 
     companion object {
-        fun fromJson(o: JSONObject): Peer = Peer(
-            o.optString("service"),
-            o.optString("repo"),
-            o.optString("secret"),
-            o.optString("deviceId"),
-            o.optString("name")
-        )
+        fun fromJson(o: JSONObject): Peer {
+            val p = Peer(
+                o.optString("service"),
+                o.optString("repo"),
+                o.optString("secret"),
+                o.optString("deviceId"),
+                o.optString("name")
+            )
+            p.avatarB64 = o.optString("avatar", "")
+            // 多对端：把上次知道的地址一起恢复，重启后不用等会合就能探测
+            val arr = o.optJSONArray("addrs")
+            if (arr != null) {
+                val list = ArrayList<String>()
+                for (i in 0 until arr.length()) {
+                    val a = arr.optString(i, "").trim()
+                    if (a.isNotEmpty()) list.add(a)
+                }
+                p.lastAddrs = list
+            }
+            return p
+        }
     }
 }
 
@@ -114,11 +131,11 @@ object Rendezvous {
     @Volatile private var pendingProfileNotify = false
     /** 本机发出资料更新通知后，等待对方确认的随机编号。 */
     @Volatile private var awaitingAckNonce: String? = null
-    /** 收到对方的资料更新通知后，待核对并确认的资料指纹。 */
+    /** 收到对方的资料更新通知后，待核对并确认的资料指纹（按好友分别记录）。 */
     private class IncomingProfile(val nonce: String, val name: String, val av: String) {
         val at: Long = System.currentTimeMillis()
     }
-    @Volatile private var incomingProfile: IncomingProfile? = null
+    private val incomingProfiles = java.util.concurrent.ConcurrentHashMap<String, IncomingProfile>()
     @Volatile private var lastResult = ""
     @Volatile private var lastOkAt = 0L
     /** 上一次看到的「本机地址指纹」，用来发现换网。 */
@@ -178,8 +195,8 @@ object Rendezvous {
     }
 
     /**
-     * 切换到某个好友：连接目标和会话密钥都换成他的。
-     * 新好友还没有已知地址时，先清掉上一位好友的地址，避免消息发错人。
+     * 切换到某个好友：只切换当前聊天对象、首选会话密钥和默认发送目标；
+     * 其他好友的 UDP 链路保持在线，继续接收他们的消息。
      */
     fun activate(deviceId: String) {
         val p = peers.firstOrNull { it.deviceId == deviceId } ?: return
@@ -187,9 +204,12 @@ object Rendezvous {
         Core.saveActivePeer(p.deviceId)
         p.appliedKey = ""
         refreshChatKeys()
+        Core.engine?.syncPeers()
+        Core.engine?.setActivePeer(p.deviceId)
         val addrs = p.lastAddrs
         if (addrs.isEmpty()) {
-            Core.engine?.resetPeers()
+            // 只有这位好友还没有已知地址：清空他的候选，别的好友链路不受影响
+            Core.engine?.clearPeerAddrs(p.deviceId)
             Core.tcpChat?.dropBroken()
             Core.tcpChat?.retryNow()
         } else {
@@ -246,15 +266,20 @@ object Rendezvous {
         if (b64.isEmpty()) "none"
         else sha256Hex(b64.toByteArray(Charsets.UTF_8)).take(12)
 
-    private fun sendControl(frame: String): Boolean {
+    private fun sendControl(frame: String, peerId: String = Core.activePeerId): Boolean {
+        val pid = peerId.ifEmpty { Core.activePeerId }
+        // TCP 只连当前聊天好友；给其他好友发控制帧走 UDP 多对端
         val tcp = Core.tcpChat
-        if (tcp != null && tcp.send(frame)) return true
+        if (pid == Core.activePeerId && tcp != null && tcp.send(frame)) return true
         val eng = Core.engine
-        if (eng != null && eng.sendControl(frame)) return true
+        if (eng != null && eng.sendControl(frame, pid)) return true
         return false
     }
 
-    /** 资料发布成功后：把新昵称/头像指纹通知当前在线好友。 */
+    private fun peerLabel(peerId: String): String =
+        peers.firstOrNull { it.deviceId == peerId }?.name?.ifEmpty { null } ?: peerId.take(8)
+
+    /** 资料发布成功后：把新昵称/头像指纹通知所有在线好友。 */
     private fun notifyProfileNow() {
         val nonce = Secure.newDeviceId()
         val json = JSONObject()
@@ -262,9 +287,13 @@ object Rendezvous {
             .put("name", deviceName)
             .put("av", avatarSig(avatarB64))
         val frame = "\u0001PROFILE|$json"
-        awaitingAckNonce = nonce
-        if (sendControl(frame)) {
-            Core.log("已把新的昵称/头像通知对方，等待对方确认")
+        var sent = 0
+        for (p in peers) {
+            if (sendControl(frame, p.deviceId)) sent++
+        }
+        if (sent > 0) {
+            awaitingAckNonce = nonce
+            Core.log("已把新的昵称/头像通知 $sent 位在线好友，等待对方确认")
         } else {
             awaitingAckNonce = null
         }
@@ -273,7 +302,7 @@ object Rendezvous {
     /**
      * 处理 TCP / UDP 收到的资料控制帧（已解密明文）。返回 true 表示这是控制帧、不应显示成聊天消息。
      */
-    fun onProfileControl(plain: String): Boolean {
+    fun onProfileControl(plain: String, peerId: String = Core.activePeerId): Boolean {
         if (plain.startsWith("\u0001PROFILE_ACK|")) {
             val nonce = plain.removePrefix("\u0001PROFILE_ACK|").trim()
             if (nonce.isNotEmpty() && nonce == awaitingAckNonce) {
@@ -292,29 +321,33 @@ object Rendezvous {
         val name = json.optString("name").trim().replace("|", " ").take(18)
         val av = json.optString("av").trim().ifEmpty { "none" }
         if (nonce.isEmpty()) return true
-        incomingProfile = IncomingProfile(nonce, name, av)
-        Core.log("对方更新了昵称/头像，正在读取并确认…")
+        incomingProfiles[peerId] = IncomingProfile(nonce, name, av)
+        Core.log("「${peerLabel(peerId)}」更新了昵称/头像，正在读取并确认…")
         syncNow()
         return true
     }
 
-    /** 收到对方资料通知后：读出对方文件并核对昵称/头像，一致才回 ACK；超时放弃（后续自然同步）。 */
+    /** 收到好友资料通知后：读出该好友文件并核对昵称/头像，一致才回 ACK；超时放弃（后续自然同步）。 */
     private fun confirmIncomingProfileIfReady() {
-        val want = incomingProfile ?: return
-        val p = peers.firstOrNull { it.deviceId == Core.activePeerId }
-        if (p == null) {
-            incomingProfile = null
-            return
-        }
-        val match = p.name == want.name && avatarSig(p.avatarB64) == want.av
-        if (match) {
-            incomingProfile = null
-            if (sendControl("\u0001PROFILE_ACK|${want.nonce}")) {
-                Core.log("已读取并确认对方的新昵称/头像")
+        if (incomingProfiles.isEmpty()) return
+        val now = System.currentTimeMillis()
+        for (peerId in incomingProfiles.keys.toList()) {
+            val want = incomingProfiles[peerId] ?: continue
+            val p = peers.firstOrNull { it.deviceId == peerId }
+            if (p == null) {
+                incomingProfiles.remove(peerId)
+                continue
             }
-        } else if (System.currentTimeMillis() - want.at > 8000L) {
-            incomingProfile = null
-            Core.log("对方资料更新读取超时，稍后会自然同步")
+            val match = p.name == want.name && avatarSig(p.avatarB64) == want.av
+            if (match) {
+                incomingProfiles.remove(peerId)
+                if (sendControl("\u0001PROFILE_ACK|${want.nonce}", peerId)) {
+                    Core.log("已读取并确认「${p.name}」的新昵称/头像")
+                }
+            } else if (now - want.at > 8000L) {
+                incomingProfiles.remove(peerId)
+                Core.log("「${p.name}」资料更新读取超时，稍后会自然同步")
+            }
         }
     }
 
@@ -367,14 +400,16 @@ object Rendezvous {
                 return "已经和「${old.name}」配对了"
             }
             peers.remove(old)
+            Core.engine?.removePeer(devIn)
         }
         peers.add(Peer(svc, repoIn, secretIn, devIn, nameIn))
         persistPeers()
         val first = Core.activePeerId.isEmpty()
         ensureActivePeer()
+        Core.engine?.syncPeers()
         if (first) {
             Chat.touch()
-            Core.engine?.resetPeers()
+            Core.engine?.setActivePeer(Core.activePeerId)
         }
         refreshChatKeys()
         Core.log("已配对「$nameIn」：$svc / $repoIn")
@@ -441,16 +476,22 @@ object Rendezvous {
         val secretClean = peerSecret.trim()
         val nameClean = peerName.trim().ifEmpty { "对方手机" }
         val old = peers.firstOrNull { it.deviceId == peerDev }
-        if (old != null) peers.remove(old)
+        if (old != null) {
+            peers.remove(old)
+            Core.engine?.removePeer(peerDev)
+        }
         peers.add(Peer(svc, repoClean, secretClean, peerDev, nameClean))
         persistPeers()
         ensureActivePeer()
+        Core.engine?.syncPeers()
         refreshChatKeys()
         // 让本机地址文件和对方仓库的缓存都重新读一遍
         publishedKey = FORCE_PUBLISH
         forceSync = true
         if (Core.activePeerId == peerDev) {
-            Core.engine?.resetPeers()
+            // 重新配对后旧地址/旧密钥不再可信：只清这一位好友的链路，等会合读到新地址
+            Core.engine?.clearPeerAddrs(peerDev)
+            Core.engine?.setActivePeer(peerDev)
             Core.tcpChat?.dropBroken()
             Core.tcpChat?.retryNow()
             Chat.touch()
@@ -466,9 +507,11 @@ object Rendezvous {
         persistPeers()
         val wasActive = Core.activePeerId == deviceId
         ensureActivePeer()
+        Core.engine?.removePeer(deviceId)
+        Core.engine?.syncPeers()
+        Core.engine?.setActivePeer(Core.activePeerId)
         refreshChatKeys()
         if (wasActive) {
-            Core.engine?.resetPeers()
             Core.tcpChat?.dropBroken()
             Core.tcpChat?.retryNow()
             if (Core.activePeerId.isNotEmpty()) activate(Core.activePeerId)
@@ -484,6 +527,8 @@ object Rendezvous {
         persistPeers()
         Core.saveActivePeer("")
         Core.engine?.resetPeers()
+        Core.engine?.syncPeers()
+        Core.engine?.setActivePeer("")
         Core.tcpChat?.dropBroken()
         refreshChatKeys()
         Chat.touch()
@@ -589,14 +634,18 @@ object Rendezvous {
                 Core.log("连接已断开，强制重读对方仓库")
             }
             wasLinked = linked
-            // 链路确实还在收包就不用读；只是「标志还亮着」但已经 15 秒没收到东西，
-            // 才每 30 秒去仓库确认一次，避免僵死连接把地址刷新堵死。
+            // 多对端：不能再因为“当前好友有包”就完全不读仓库，否则其他好友换网后永远拿不到新地址。
+            // 已连接时每 30 秒刷新一次所有好友；有好友静默超过 9 秒时 3 秒后立刻重读，尽快自愈。
             // 用户主动点了同步（换昵称/头像等）时即使已连接也马上同步一次。
-            val heardRecently = Core.lastHeardAt > 0 &&
-                System.currentTimeMillis() - Core.lastHeardAt < 15_000L
-            if (linked && !netChanged && !forcedSync && incomingProfile == null && (heardRecently ||
-                    System.currentTimeMillis() - lastReadAt < LINKED_READ_MS)
-            ) {
+            val nowLoop = System.currentTimeMillis()
+            val anyStale = peers.any { p ->
+                val h = Core.engine?.lastHeard(p.deviceId) ?: 0L
+                h > 0L && nowLoop - h > 9_000L
+            }
+            val needRead = netChanged || forcedSync || incomingProfiles.isNotEmpty() ||
+                lastReadAt == 0L || nowLoop - lastReadAt >= LINKED_READ_MS ||
+                (linked && anyStale && nowLoop - lastReadAt >= 3_000L)
+            if (linked && !needRead) {
                 rounds = 0
                 lastResult = "已连接，暂停同步"
                 waitFor(LINK_CHECK_MS)
@@ -771,14 +820,20 @@ object Rendezvous {
             }
             p.lastCommit = digest
             // 对方改了昵称：跟着更新本地记录，抽屉 / 聊天标题 / 好友列表自动刷新
+            var persistNeeded = false
             val remoteName = obj.optString("name", "").trim().replace("|", " ").take(18)
             if (remoteName.isNotEmpty() && remoteName != p.name) {
                 p.name = remoteName
-                persistPeers()
+                persistNeeded = true
                 Core.log("「$remoteName」更新了昵称")
             }
-            // 对方换了头像：更新内存里的头像数据，界面轮询到后自动刷新
-            p.avatarB64 = obj.optString("avatar", "").trim()
+            // 对方换了头像：更新内存里的头像数据并写入本地缓存，界面轮询到后自动刷新
+            val remoteAvatar = obj.optString("avatar", "").trim()
+            if (remoteAvatar != p.avatarB64) {
+                p.avatarB64 = remoteAvatar
+                persistNeeded = true
+            }
+            if (persistNeeded) persistPeers()
             val arr = obj.optJSONArray("addrs")
             val addrs = ArrayList<String>()
             if (arr != null) {
@@ -795,21 +850,40 @@ object Rendezvous {
         return lastErr
     }
 
-    /** 读到新地址：只有在聊这位好友时才切连接，别的人只记下来备用。 */
+    /** 读到新地址：给这位好友更新 UDP 候选地址，其他好友的链路不受影响。 */
     private fun applyAddrs(p: Peer, addrs: List<String>, force: Boolean = false) {
         if (addrs.isEmpty()) return
-        if (p.deviceId != Core.activePeerId) return
         val key = addrs.joinToString(",")
         if (!force && key == p.appliedKey) return
-        val engine = Core.engine ?: return
         p.appliedKey = key
         p.lastError = ""
-        Core.log("会合读到「${p.name}」的新地址：" + addrs.joinToString(", "))
-        // 用新地址整组替换旧候选，避免继续朝历史旧地址连
-        engine.setPeers(addrs)
+        persistPeers()
+        Core.log("会合读到「${p.name}」的地址：" + addrs.joinToString(", "))
+        // 用新地址整组替换这位好友的旧候选，避免继续朝历史旧地址连
+        Core.engine?.syncPeers()
+        Core.engine?.updatePeerAddrs(p.deviceId, addrs)
+        if (p.deviceId == Core.activePeerId) {
+            Core.tcpChat?.reconnectIfStale(addrs)
+            Core.tcpChat?.retryNow()
+        }
+    }
+
+    /** 手动粘贴当前聊天好友的地址：更新候选并立刻探测。 */
+    fun setManualAddrs(raw: List<String>): String? {
+        val p = peers.firstOrNull { it.deviceId == Core.activePeerId }
+            ?: return "先添加好友，再填对方地址"
+        val addrs = raw.map { it.trim() }.filter { it.isNotEmpty() }
+        if (addrs.isEmpty()) return "先填对方地址"
+        p.lastAddrs = addrs
+        p.appliedKey = addrs.joinToString(",")
+        persistPeers()
+        Core.engine?.syncPeers()
+        Core.engine?.setActivePeer(p.deviceId)
+        Core.engine?.updatePeerAddrs(p.deviceId, addrs)
         Core.tcpChat?.reconnectIfStale(addrs)
         Core.tcpChat?.retryNow()
-        refreshChatKeys()
+        wake()
+        return null
     }
 
     // ---------------- 会话密钥 ----------------
@@ -817,12 +891,10 @@ object Rendezvous {
     @Synchronized
     private fun refreshChatKeys() {
         val list = peers.toList()
-        val all = list.map { Secure.chatSecret(secret, it.secret) }
-        // 当前和谁聊，就先用谁的密钥；切换好友后必须立刻生效
-        val active = list.firstOrNull { it.deviceId == Core.activePeerId }
-        val preferred = active?.let { Secure.chatSecret(secret, it.secret) }
-            ?: all.firstOrNull()
-        Secure.updateChatKeys(all, preferred)
+        val materials = LinkedHashMap<String, String>()
+        for (p in list) materials[p.deviceId] = Secure.chatSecret(secret, p.secret)
+        // 多对端：全部好友的密钥都注册进去；当前聊天好友作为首选密钥
+        Secure.updatePeerKeys(materials, Core.activePeerId)
     }
 
     // ---------------- 仓库 API ----------------

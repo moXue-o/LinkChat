@@ -1,53 +1,27 @@
 package com.example.roamkeep.ui.navigation
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsTopHeight
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.NetworkCheck
-import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.PersonAdd
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalDrawerSheet
-import androidx.compose.material3.ModalNavigationDrawer
-import androidx.compose.material3.Text
-import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -55,28 +29,38 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.roamkeep.Core
 import com.example.roamkeep.Remote
-import com.example.roamkeep.ui.components.InitialAvatar
-import com.example.roamkeep.ui.components.JetchatLogo
+import com.example.roamkeep.ui.screens.AppBottomDock
 import com.example.roamkeep.ui.screens.ChatScreen
+import com.example.roamkeep.ui.screens.DevicesScreen
 import com.example.roamkeep.ui.screens.DiagnosticsScreen
+import com.example.roamkeep.ui.screens.FriendInfoScreen
 import com.example.roamkeep.ui.screens.FriendsScreen
+import com.example.roamkeep.ui.screens.HomeScreen
 import com.example.roamkeep.ui.screens.ProfileScreen
 import com.example.roamkeep.ui.screens.SettingsScreen
-import com.example.roamkeep.ui.state.ConversationUi
-import com.example.roamkeep.ui.state.DrawerUi
-import com.example.roamkeep.ui.state.rememberPolledState
-import com.example.roamkeep.ui.theme.JetchatDimens
 import com.example.roamkeep.ui.theme.JetchatTheme
-import com.example.roamkeep.ui.util.conversationTimeText
-import kotlinx.coroutines.launch
+
+/** iOS 微信风格的推入曲线：快出慢停。 */
+private val IosPushEasing = CubicBezierEasing(0.32f, 0.72f, 0f, 1f)
+private const val PUSH_DURATION_MS = 360
+private const val PARALLAX_FRACTION = 0.28f
 
 /**
- * 应用骨架（照 Jetchat：ModalNavigationDrawer + NavHost）。
- * 启动直接落在当前好友的聊天页，左侧滑出抽屉切换会话/进入其他页面。
+ * 应用外壳（2026 浅蓝灰改版）：
+ *  - 起始页是会话列表主页（HomeScreen），底部悬浮胶囊底栏：会话 / 设备 / 我的；
+ *  - 点会话进入聊天页；设置从“我的”进入；设置里的诊断页独立跳转；
+ *  - 旧的侧边抽屉、三条杠入口已移除；
+ *  - 二级页（聊天/设置/好友/诊断）采用 iOS 微信式从右推入、返回右滑退出；
+ *    配合 Navigation 2.8 的预测性返回支持，系统返回手势进行时页面跟手滑动，
+ *    底层页面同步做 28% 视差位移。
  */
 @Composable
-fun JetchatApp() {
-    // 主题偏好存在 Core 里，设置页修改后立即生效
+fun JetchatApp(
+    /** 从通知点进来时要直达的好友设备号；没有则为 null。 */
+    pendingPeerId: String? = null,
+    /** 已经处理完直达请求（切换好友并跳到聊天页），通知调用方清掉待处理值。 */
+    onPeerOpened: () -> Unit = {}
+) {
     var themeMode by rememberSaveable { mutableStateOf(Core.themeMode) }
     val darkTheme = when (themeMode) {
         Core.THEME_LIGHT -> false
@@ -85,95 +69,155 @@ fun JetchatApp() {
     }
 
     JetchatTheme(darkTheme = darkTheme) {
-        val drawerState = rememberDrawerState(DrawerValue.Closed)
         val navController = rememberNavController()
-        val scope = rememberCoroutineScope()
         val backStackEntry by navController.currentBackStackEntryAsState()
         val currentRoute = backStackEntry?.destination?.route
+        val showDock = currentRoute == Routes.HOME ||
+            currentRoute == Routes.DEVICES ||
+            currentRoute == Routes.PROFILE
 
-        // 抽屉会话列表轮询（1.2s 一次，从后台 :net 进程取快照）
-        val drawerUi = rememberPolledState(key = "drawer", intervalMs = 1200L) { Remote.drawerUi() }
-
-        val openSettings: () -> Unit = {
-            if (currentRoute != Routes.SETTINGS) {
-                navController.navigate(Routes.SETTINGS) { launchSingleTop = true }
+        // 点通知直达对应好友：切到 :net 的当前聊天对象并进入聊天页；返回回到会话列表
+        LaunchedEffect(pendingPeerId) {
+            val pid = pendingPeerId
+            if (!pid.isNullOrEmpty()) {
+                Remote.activatePeer(pid)
+                if (currentRoute != Routes.CHAT) {
+                    navController.navigate(Routes.CHAT) {
+                        popUpTo(Routes.HOME) { inclusive = false }
+                        launchSingleTop = true
+                    }
+                }
+                onPeerOpened()
             }
         }
-        val openFriends: () -> Unit = {
-            if (currentRoute != Routes.FRIENDS) {
-                navController.navigate(Routes.FRIENDS) { launchSingleTop = true }
-            }
-        }
 
-        ModalNavigationDrawer(
-            drawerState = drawerState,
-            gesturesEnabled = currentRoute == Routes.CHAT,
-            drawerContent = {
-                ModalDrawerSheet(
-                    modifier = Modifier.width(JetchatDimens.drawerWidth),
-                    drawerShape = RoundedCornerShape(topEnd = 24.dp, bottomEnd = 24.dp),
-                    drawerContainerColor = MaterialTheme.colorScheme.surface,
-                    drawerContentColor = MaterialTheme.colorScheme.onSurface,
-                    drawerTonalElevation = 0.dp
-                ) {
-                    JetchatDrawerContent(
-                        ui = drawerUi,
-                        currentRoute = currentRoute,
-                        onSelectConversation = { peerId ->
-                            Remote.activatePeer(peerId)
-                            scope.launch { drawerState.close() }
-                            if (currentRoute != Routes.CHAT) {
-                                navController.navigate(Routes.CHAT) {
-                                    popUpTo(Routes.CHAT) { inclusive = false }
-                                    launchSingleTop = true
-                                }
-                            }
-                        },
-                        onOpenFriends = {
-                            scope.launch { drawerState.close() }
-                            openFriends()
-                        },
-                        onOpenRoute = { route ->
-                            scope.launch { drawerState.close() }
-                            if (route == Routes.CHAT) {
-                                navController.popBackStack(Routes.CHAT, false)
-                            } else if (currentRoute != route) {
-                                navController.navigate(route) { launchSingleTop = true }
-                            }
-                        }
-                    )
+        // 二级页：从右推入、返回右滑退出；HOME/DEVICES/PROFILE 是底栏一级页
+        fun isSecondary(route: String?): Boolean =
+            route == Routes.CHAT || route == Routes.FRIEND_INFO || route == Routes.SETTINGS ||
+                route == Routes.DIAGNOSTICS || route == Routes.FRIENDS
+
+        fun selectTab(key: String) {
+            when (key) {
+                "home" -> if (currentRoute != Routes.HOME) {
+                    navController.popBackStack(Routes.HOME, false)
+                }
+                "devices" -> if (currentRoute != Routes.DEVICES) {
+                    navController.navigate(Routes.DEVICES) {
+                        popUpTo(Routes.HOME) { inclusive = false }
+                        launchSingleTop = true
+                    }
+                }
+                "me" -> if (currentRoute != Routes.PROFILE) {
+                    navController.navigate(Routes.PROFILE) {
+                        popUpTo(Routes.HOME) { inclusive = false }
+                        launchSingleTop = true
+                    }
                 }
             }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
         ) {
             NavHost(
                 navController = navController,
-                startDestination = Routes.CHAT
+                startDestination = Routes.HOME,
+                // 不再按 showDock 动态给 NavHost 加底部 padding：否则推入/返回转场中页面高度会突然变化 96dp。
+                // 底栏占位由各底栏页面自己的底部留白处理（会话列表 bottom 112dp，我的页末尾 96dp）。
+                modifier = Modifier.fillMaxSize(),
+                // 进入二级页：新页从右侧整页推入，底层页向左退 28% 做视差
+                enterTransition = {
+                    if (isSecondary(targetState.destination.route)) {
+                        slideInHorizontally(
+                            animationSpec = tween(PUSH_DURATION_MS, easing = IosPushEasing)
+                        ) { fullWidth -> fullWidth }
+                    } else {
+                        // 底栏一级页之间切换：淡入
+                        fadeIn(animationSpec = tween(180))
+                    }
+                },
+                exitTransition = {
+                    if (isSecondary(targetState.destination.route)) {
+                        slideOutHorizontally(
+                            animationSpec = tween(PUSH_DURATION_MS, easing = IosPushEasing)
+                        ) { fullWidth -> -(fullWidth * PARALLAX_FRACTION).toInt() }
+                    } else {
+                        fadeOut(animationSpec = tween(160))
+                    }
+                },
+                // 返回：与推入严格互逆（底层页从 -28% 回到 0）
+                popEnterTransition = {
+                    if (isSecondary(initialState.destination.route)) {
+                        slideInHorizontally(
+                            animationSpec = tween(PUSH_DURATION_MS, easing = IosPushEasing)
+                        ) { fullWidth -> -(fullWidth * PARALLAX_FRACTION).toInt() }
+                    } else {
+                        fadeIn(animationSpec = tween(180))
+                    }
+                },
+                // 预测性返回手势进度会直接驱动这个退出转场：聊天页跟手向右滑出
+                popExitTransition = {
+                    if (isSecondary(initialState.destination.route)) {
+                        slideOutHorizontally(
+                            animationSpec = tween(PUSH_DURATION_MS, easing = IosPushEasing)
+                        ) { fullWidth -> fullWidth }
+                    } else {
+                        fadeOut(animationSpec = tween(160))
+                    }
+                }
             ) {
+                composable(Routes.HOME) {
+                    HomeScreen(
+                        onOpenChat = {
+                            navController.navigate(Routes.CHAT) { launchSingleTop = true }
+                        },
+                        onOpenDevices = {
+                            navController.navigate(Routes.FRIENDS) { launchSingleTop = true }
+                        }
+                    )
+                }
                 composable(Routes.CHAT) {
                     ChatScreen(
-                        onOpenDrawer = { scope.launch { drawerState.open() } },
-                        onOpenSettings = openSettings,
-                        onOpenFriends = openFriends
+                        onOpenFriendInfo = {
+                            navController.navigate(Routes.FRIEND_INFO) { launchSingleTop = true }
+                        },
+                        onOpenFriends = {
+                            navController.navigate(Routes.FRIENDS) { launchSingleTop = true }
+                        }
                     )
+                }
+                composable(Routes.FRIEND_INFO) {
+                    FriendInfoScreen(onBack = { navController.popBackStack() })
+                }
+                composable(Routes.DEVICES) {
+                    DevicesScreen()
                 }
                 composable(Routes.FRIENDS) {
                     FriendsScreen(
-                        onBack = { navController.popBackStack() },
+                        onBack = { navController.popBackStack(Routes.HOME, false) },
                         onOpenChat = { peerId ->
                             Remote.activatePeer(peerId)
-                            navController.popBackStack(Routes.CHAT, false)
+                            navController.navigate(Routes.CHAT) { launchSingleTop = true }
                         },
-                        onOpenSettings = openSettings
+                        onOpenSettings = {
+                            navController.navigate(Routes.SETTINGS) { launchSingleTop = true }
+                        }
                     )
                 }
                 composable(Routes.PROFILE) {
                     ProfileScreen(
-                        onBack = { navController.popBackStack() },
-                        onOpenSettings = openSettings,
+                        onBack = { navController.popBackStack(Routes.HOME, false) },
+                        onOpenSettings = {
+                            navController.navigate(Routes.SETTINGS) { launchSingleTop = true }
+                        },
                         onOpenDiagnostics = {
                             navController.navigate(Routes.DIAGNOSTICS) { launchSingleTop = true }
                         },
-                        onOpenFriends = openFriends
+                        onOpenFriends = {
+                            navController.navigate(Routes.FRIENDS) { launchSingleTop = true }
+                        }
                     )
                 }
                 composable(Routes.SETTINGS) {
@@ -188,230 +232,37 @@ fun JetchatApp() {
                             }
                         },
                         onBack = { navController.popBackStack() },
-                        onOpenFriends = openFriends
+                        onOpenFriends = {
+                            navController.navigate(Routes.FRIENDS) { launchSingleTop = true }
+                        },
+                        onOpenDiagnostics = {
+                            navController.navigate(Routes.DIAGNOSTICS) { launchSingleTop = true }
+                        }
                     )
                 }
                 composable(Routes.DIAGNOSTICS) {
                     DiagnosticsScreen(onBack = { navController.popBackStack() })
                 }
             }
-        }
-    }
-}
 
-/** 抽屉内容（Jetchat 最新 Drawer）：Logo 头部 + 分区标题 + 胶囊选中行。 */
-@Composable
-private fun JetchatDrawerContent(
-    ui: DrawerUi,
-    currentRoute: String?,
-    onSelectConversation: (String) -> Unit,
-    onOpenFriends: () -> Unit,
-    onOpenRoute: (String) -> Unit
-) {
-    val scrollState = rememberScrollState()
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.surface)
-            .verticalScroll(scrollState)
-    ) {
-        // 状态栏留白
-        Spacer(Modifier.windowInsetsTopHeight(WindowInsets.statusBars))
-
-        // 抽屉头：Jetchat 双气泡 Logo + 应用名
-        Row(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            JetchatLogo(size = 28.dp)
-            Spacer(Modifier.width(10.dp))
-            Text(
-                text = "LinkChat",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-        }
-        DrawerDivider()
-
-        DrawerItemHeader("会话")
-        if (ui.conversations.isEmpty()) {
-            // 没有好友时的引导行（真实空状态，不放假会话）
-            DrawerActionItem(
-                icon = Icons.Filled.Add,
-                text = "还没有好友，点击添加",
-                selected = false,
-                onClick = onOpenFriends
-            )
-        } else {
-            ui.conversations.forEach { conv ->
-                DrawerChatItem(
-                    chat = conv,
-                    selected = currentRoute == Routes.CHAT && conv.peerId == ui.activePeerId,
-                    onClick = { onSelectConversation(conv.peerId) }
+            AnimatedVisibility(
+                visible = showDock,
+                enter = fadeIn(animationSpec = tween(180)),
+                exit = fadeOut(animationSpec = tween(180)),
+                modifier = Modifier.align(Alignment.BottomCenter)
+            ) {
+                AppBottomDock(
+                    selected = when (currentRoute) {
+                        Routes.DEVICES -> "devices"
+                        Routes.PROFILE -> "me"
+                        else -> "home"
+                    },
+                    onSelect = { selectTab(it) },
+                    modifier = Modifier
+                        .navigationBarsPadding()
+                        .padding(bottom = 12.dp)
                 )
             }
         }
-
-        DrawerDivider(modifier = Modifier.padding(horizontal = 28.dp))
-        DrawerActionItem(
-            icon = Icons.Filled.PersonAdd,
-            text = "添加好友",
-            selected = currentRoute == Routes.FRIENDS,
-            onClick = { onOpenRoute(Routes.FRIENDS) }
-        )
-
-        DrawerDivider(modifier = Modifier.padding(horizontal = 28.dp))
-        DrawerItemHeader("更多")
-        DrawerActionItem(
-            icon = Icons.Filled.Person,
-            text = "我的资料",
-            selected = currentRoute == Routes.PROFILE,
-            onClick = { onOpenRoute(Routes.PROFILE) }
-        )
-        DrawerActionItem(
-            icon = Icons.Filled.Settings,
-            text = "设置",
-            selected = currentRoute == Routes.SETTINGS,
-            onClick = { onOpenRoute(Routes.SETTINGS) }
-        )
-        DrawerActionItem(
-            icon = Icons.Filled.NetworkCheck,
-            text = "网络诊断",
-            selected = currentRoute == Routes.DIAGNOSTICS,
-            onClick = { onOpenRoute(Routes.DIAGNOSTICS) }
-        )
-
-        Spacer(Modifier.height(JetchatDimens.spaceLg))
-    }
-}
-
-/** 分割线（Jetchat DividerItem）：低对比、与 section 对齐。 */
-@Composable
-private fun DrawerDivider(modifier: Modifier = Modifier) {
-    HorizontalDivider(
-        modifier = modifier,
-        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f)
-    )
-}
-
-/** 抽屉小标题（Jetchat DrawerItemHeader）：52dp 高，左侧 28dp。 */
-@Composable
-private fun DrawerItemHeader(text: String) {
-    Box(
-        modifier = Modifier
-            .heightIn(min = 52.dp)
-            .padding(horizontal = 28.dp),
-        contentAlignment = Alignment.CenterStart
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-    }
-}
-
-/** 会话行（Jetchat ChatItem）：56dp 高、左右 12dp 外距、CircleShape 胶囊；选中 primaryContainer + primary。 */
-@Composable
-private fun DrawerChatItem(
-    chat: ConversationUi,
-    selected: Boolean,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 2.dp)
-            .heightIn(min = 56.dp)
-            .clip(CircleShape)
-            .background(
-                if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        InitialAvatar(
-            name = chat.initial,
-            size = 34.dp,
-            avatarColor = if (selected) MaterialTheme.colorScheme.primary
-            else MaterialTheme.colorScheme.primaryContainer,
-            contentColor = if (selected) MaterialTheme.colorScheme.onPrimary
-            else MaterialTheme.colorScheme.onPrimaryContainer,
-            avatarB64 = chat.avatar
-        )
-        Spacer(Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = chat.name,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = if (selected) MaterialTheme.colorScheme.primary
-                else MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = chat.preview,
-                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Normal),
-                color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.8f)
-                else MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        if (chat.at > 0L) {
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = conversationTimeText(chat.at),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-    }
-}
-
-/** 抽屉功能行（Jetchat ProfileItem）：24dp 图标 + 文字，选中态与选中会话一致。 */
-@Composable
-private fun DrawerActionItem(
-    icon: ImageVector,
-    text: String,
-    selected: Boolean,
-    onClick: () -> Unit
-) {
-    val contentColor = if (selected) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp)
-            .heightIn(min = 52.dp)
-            .clip(CircleShape)
-            .background(
-                if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (selected) MaterialTheme.colorScheme.primary else contentColor,
-            modifier = Modifier.size(24.dp)
-        )
-        Spacer(Modifier.width(12.dp))
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodyMedium,
-            color = if (selected) MaterialTheme.colorScheme.primary
-            else MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
     }
 }

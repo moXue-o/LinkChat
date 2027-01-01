@@ -1,9 +1,11 @@
 package com.example.roamkeep
 
 import android.util.Base64
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
@@ -32,6 +34,9 @@ object Secure {
 
     @Volatile private var current: SecretKey? = null
     @Volatile private var candidates: List<SecretKey> = emptyList()
+    /** 按好友维护的会话密钥：peerId → chatSecret 派生密钥。多对端 UDP 用来识别发送者/认证 HELLO。 */
+    @Volatile private var peerKeys: Map<String, SecretKey> = emptyMap()
+    @Volatile private var preferredPeerId: String = ""
 
     /** 20 位随机配对码，去掉了容易看错的 0/O/1/l。 */
     fun newSecret(len: Int = 20): String {
@@ -88,6 +93,113 @@ object Secure {
     }
 
     fun hasChatKey(): Boolean = current != null
+
+    // ---------------- 多对端：按好友维护密钥 ----------------
+
+    /** 一次性刷新全部好友的会话密钥；preferredPeer 是当前聊天好友。 */
+    @Synchronized
+    fun updatePeerKeys(materials: Map<String, String>, preferredPeer: String?) {
+        val keys = LinkedHashMap<String, SecretKey>()
+        for ((id, m) in materials) keys[id] = keyOf(m)
+        peerKeys = keys
+        val pick = preferredPeer?.takeIf { keys.containsKey(it) } ?: keys.keys.firstOrNull()
+        preferredPeerId = pick ?: ""
+        current = pick?.let { keys[it] }
+        candidates = keys.values.toList()
+    }
+
+    /** 切换当前聊天好友：只换首选密钥，不影响其他好友的密钥。 */
+    @Synchronized
+    fun setPreferredPeer(peerId: String) {
+        val k = peerKeys[peerId] ?: return
+        preferredPeerId = peerId
+        current = k
+    }
+
+    fun hasKeyFor(peerId: String): Boolean = peerKeys.containsKey(peerId)
+
+    fun encryptTextForPeer(peerId: String, plain: String): String? {
+        val k = peerKeys[peerId] ?: return null
+        return try {
+            Base64.encodeToString(seal(k, plain.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun encryptBytesForPeer(peerId: String, data: ByteArray): String? {
+        val k = peerKeys[peerId] ?: return null
+        return try {
+            Base64.encodeToString(seal(k, data), Base64.NO_WRAP)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 依次用首选密钥 + 其他好友密钥尝试解密，返回 (发送者 peerId, 明文)；解不开返回 null。 */
+    fun decryptForPeer(token: String): Pair<String, String>? {
+        val data = decodeToken(token) ?: return null
+        for ((peerId, key) in orderedPeerKeys()) {
+            val plain = open(key, data) ?: continue
+            return peerId to String(plain, Charsets.UTF_8)
+        }
+        return null
+    }
+
+    fun decryptBytesForPeer(token: String): Pair<String, ByteArray>? {
+        val data = decodeToken(token) ?: return null
+        for ((peerId, key) in orderedPeerKeys()) {
+            val plain = open(key, data) ?: continue
+            return peerId to plain
+        }
+        return null
+    }
+
+    private fun decodeToken(token: String): ByteArray? = try {
+        Base64.decode(token, Base64.NO_WRAP)
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun orderedPeerKeys(): List<Pair<String, SecretKey>> {
+        val keys = peerKeys
+        if (keys.isEmpty()) return emptyList()
+        val out = ArrayList<Pair<String, SecretKey>>(keys.size)
+        val pref = preferredPeerId
+        keys[pref]?.let { out.add(pref to it) }
+        for ((id, k) in keys) {
+            if (id != pref) out.add(id to k)
+        }
+        return out
+    }
+
+    // ---------------- HELLO 心跳认证 ----------------
+
+    /** 用和该好友的会话密钥对 HELLO 做 HMAC-SHA256，取前 16 个十六进制字符。 */
+    fun helloTag(peerId: String, ts: String, devId: String): String? {
+        val k = peerKeys[peerId] ?: return null
+        return hmacHex(k, "hello|$ts|$devId")
+    }
+
+    fun verifyHelloTag(peerId: String, ts: String, devId: String, tag: String): Boolean {
+        val k = peerKeys[peerId] ?: return false
+        val want = hmacHex(k, "hello|$ts|$devId") ?: return false
+        return MessageDigest.isEqual(
+            want.toByteArray(Charsets.UTF_8),
+            tag.toByteArray(Charsets.UTF_8)
+        )
+    }
+
+    private fun hmacHex(key: SecretKey, msg: String): String? = try {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(key.encoded, "HmacSHA256"))
+        val out = mac.doFinal(msg.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(16)
+        for (i in 0 until 8) sb.append("%02x".format(out[i].toInt() and 0xFF))
+        sb.toString()
+    } catch (_: Exception) {
+        null
+    }
 
     // ---------------- 聊天消息 ----------------
 
