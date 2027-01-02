@@ -78,7 +78,7 @@ object ShizukuManager {
         val existing = "if [ -f $GUARD_PID ]; then " +
             "p=\$(cat $GUARD_PID 2>/dev/null); " +
             "if [ -n \"\$p\" ] && [ -d /proc/\$p ] && grep -q ReviveActivity /proc/\$p/cmdline 2>/dev/null " +
-            "&& grep -q \"sleep 3\" /proc/\$p/cmdline 2>/dev/null; then exit 0; fi; " +
+            "&& grep -q \"roamguard_v2\" /proc/\$p/cmdline 2>/dev/null; then exit 0; fi; " +
             "kill \$p 2>/dev/null; rm -f $GUARD_PID; fi; exit 1"
         if (exec(existing) == 0) {
             Core.log("shizuku> shell 守护已在运行，无需重建")
@@ -88,14 +88,31 @@ object ShizukuManager {
         // 注意：HyperOS / MIUI 会拦截 shell 直接 start-service / start-foreground-service
         // （WakePathChecker + Android 后台启动限制），所以改成先补上 MIUI 自启动权限，
         // 再显式启动透明 ReviveActivity，由它在前台身份下把 RoamService 拉起来（不显示界面）。
-        val loop = "while true; do " +
+        val loop = "cnt=0; while true; do " +
             "if ! ps -A | grep -q \"$pkg:net\"; then " +
             "appops set $pkg 10008 allow >/dev/null 2>&1; " +
             "appops set $pkg RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1; " +
             "am set-standby-bucket $pkg active >/dev/null 2>&1; " +
             "dumpsys deviceidle whitelist +$pkg >/dev/null 2>&1; " +
             "am start --user 0 -n $pkg/.ReviveActivity >/dev/null 2>&1; " +
-            "fi; sleep 3; done"
+            "fi; " +
+            // 移动数据缺 IPv6 默认路由自愈：无 Wi-Fi、移动数据开着、移动网卡有全局 IPv6 地址
+            // 却没有 ::/0 默认路由时（部分 5G 拨号会话会出现），连续确认 3 次后自动重拨移动数据。
+            "if [ -d /sys/class/net/ccmni0 ] || [ -d /sys/class/net/ccmni1 ] || [ -d /sys/class/net/ccmni2 ]; then " +
+            "wl=\$(ip -o addr show wlan0 2>/dev/null | grep -c \"inet \"); " +
+            "md=\$(settings get global mobile_data 2>/dev/null); " +
+            "has6=\$(ip -6 route show table all 2>/dev/null | grep -c \"^default.*ccmni\"); " +
+            "if [ \"\$wl\" = \"0\" ] && [ \"\$md\" = \"1\" ] && [ \"\$has6\" = \"0\" ] && " +
+            "ip -o addr 2>/dev/null | grep -qE \"ccmni[0-9]+ +inet6 2\"; then " +
+            "cnt=\$((cnt+1)); " +
+            "if [ \"\$cnt\" -ge 3 ]; then " +
+            "svc data disable; sleep 1; svc data enable; " +
+            "echo \"\$(date) auto redial mobile data for missing IPv6 default route\" >> /data/local/tmp/roamguard_net.log; " +
+            "cnt=0; sleep 25; " +
+            "fi; " +
+            "else cnt=0; fi; " +
+            "else cnt=0; fi; " +
+            "sleep 3; done # roamguard_v2"
         val cmd = "(nohup sh -c '$loop' >/dev/null 2>&1 </dev/null & echo \$! > $GUARD_PID)"
         val code = exec(cmd)
         Core.log("shizuku> 启动 shell 守护  ${if (code == 0) "成功（3 秒内自动拉起被杀的后台服务）" else "失败($code)"}")
